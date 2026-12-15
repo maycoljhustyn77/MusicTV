@@ -1,6 +1,6 @@
 # CONTRACT-TV.md — MusicTV (Android TV)
 
-**Versión 0.5 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
+**Versión 0.6 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
 Cada cambio se anota al final en "Cambios".
 
 **Estado de cada cosa:** `[definido]` = el contrato está fijo, el código real aún no existe (hay un núcleo FALSO para probar la interfaz). Nada está compilado ni probado en una TV todavía.
@@ -165,6 +165,7 @@ Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90
 - Cuentan dentro del límite: audio, letra y partes separadas.
 
 ## Cambios
+- v0.6 (2026-12-15): integrada la `ui/` de Claude C (C3: `MainActivity.kt` + `Vistas.kt`, vistas puras, sin dependencias nuevas; reemplaza la pantalla provisional de B). Tema del manifest: `Theme.Material.NoActionBar.Fullscreen`. Sin cambios en el protocolo ni en la API. Sigue SIN COMPILAR: lo confirma el primer build de GitHub.
 - v0.5 (2026-12-15): T1e — `com.google.zxing:core:3.5.3` en `ui` (QR); el workflow ahora genera DOS APK: `MusicTV-debug` y `MusicTV-release` (optimizado con R8, firmado con la llave de debug pública de Android; es el que hay que probar para medir velocidad y memoria reales); caché de Gradle. **Aviso para C:** el APK release usa R8: no usar reflexión para encontrar clases de la interfaz; si C agrega una librería, avisar para ver si necesita reglas en `app/proguard-rules.pro`.
 - v0.4 (2026-12-14): datos reales de la tele (Android 14, 4 núcleos, Mali-450, 8 GB): manifest con `PlaybackService` `mediaPlayback` y `POST_NOTIFICATIONS`; Guardadas por defecto 512 MB (opciones 128–1024 MB, piso de 600 MB libres); pedido gráfico para C; `Diag.memoryLine()` y línea de memoria + cuadros/s en la pantalla provisional.
 - v0.3b (2026-12-14): T1c — esqueleto del proyecto: módulos `:app`, `:core`, `:ui`; `CoreProvider.get(context)` (devuelve el núcleo falso por ahora); la clase de arranque debe ser `com.musictv.ui.MainActivity` (hoy provisional, de B). Sin cambios en el protocolo.
