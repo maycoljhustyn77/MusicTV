@@ -1,0 +1,11 @@
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore_base64.txt
+SECRETS-LEEME.txt
+lmm-llave/
+.idea/

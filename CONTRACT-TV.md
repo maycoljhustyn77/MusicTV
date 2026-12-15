@@ -1,0 +1,173 @@
+# CONTRACT-TV.md — MusicTV (Android TV)
+
+**Versión 0.5 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
+Cada cambio se anota al final en "Cambios".
+
+**Estado de cada cosa:** `[definido]` = el contrato está fijo, el código real aún no existe (hay un núcleo FALSO para probar la interfaz). Nada está compilado ni probado en una TV todavía.
+
+## Datos reales de la tele de Maycol (foto de "Info del sistema")
+**Android 14** (no 11), **1 GB de RAM**, **4 núcleos**, **GPU Mali-450** (muy débil: poco relleno), **8 GB de almacenamiento en total**, modelo genérico "SMART_TV", firmware 2025-08-21. Todo lo que dice "Android 11" en versiones anteriores se lee como Android 14. Consecuencias:
+- `targetSdk 34`; `PlaybackService` con `foregroundServiceType="mediaPlayback"`; permisos `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK` y `POST_NOTIFICATIONS` (API 33+). La interfaz pide `POST_NOTIFICATIONS` una sola vez, al primer `play`; si lo niegan, la música suena igual. El servicio de reproducción solo se inicia con la app visible (Android 14 restringe iniciarlo desde segundo plano).
+- 4 núcleos: nada de varios hilos pesados a la vez; el núcleo usa lo mínimo.
+- Mali-450 (OpenGL ES 2.0): ver sección 6.
+
+---
+
+## 0. Decisiones (a pedido de la revisión de Claude A)
+
+| Tema | Decisión |
+|---|---|
+| Coroutines | **Sí, kotlinx-coroutines (la parte básica)**, porque `StateFlow` las necesita. Uso permitido: `StateFlow`, `SharedFlow`, `suspend`, `launch`. Nada de canales complicados ni mil corrutinas. |
+| Canal tele ↔ celular | **Mensajes JSON, uno por línea, sobre un socket TCP directo** (no WebSocket, no HTTP). Menos código y menos errores; los dos extremos son nativos. Los sockets directos no caen en la política de Android que bloquea HTTP sin cifrar (esa política solo mira a las librerías HTTP) → **no hace falta `networkSecurityConfig`**. Lo verifico antes de programar el servidor. |
+| Archivos de partes separadas | **Por el mismo canal, en trozos** (sección 4.4). Sin subida HTTP. |
+| Servicio | Solo mientras suena música (servicio de reproducción con notificación). El servidor de emparejado funciona mientras la app está abierta o sonando; **si la app está cerrada, el celular no puede despertarla**. |
+| UI | Decide C (vistas/Leanback o Compose for TV). Presupuesto de memoria en la sección 6. |
+
+## 1. Lo que hace cada carpeta
+
+- `core/` (B): reproducir, letras, guardadas, emparejado, API. Paquete `com.musictv.core`.
+- `ui/` (C): pantallas. Solo usa `com.musictv.core.api.*`. **Nunca** importa nada de `core/` fuera de `api`.
+- El celular (A) usa el protocolo de la sección 4 (a través del plugin nativo T2).
+
+Para trabajar sin esperar: `FakeMusicTvCore` (en `core/.../fake/`) cumple la misma interfaz con datos de ejemplo.
+
+## 2. API del núcleo para la interfaz — `MusicTvCore` (Kotlin, ver `core/src/main/kotlin/com/musictv/core/api/`)
+
+Estados (`StateFlow`, siempre tienen valor): `state: PlayerState`, `lyrics: LyricsState`, `pairing: PairingState`, `saved: List<SavedTrack>`, `storage: StorageInfo`, `downloads: Map<id, percent>`.
+Avisos sueltos: `events: SharedFlow<CoreEvent>`. Bandera: `lowRam: Boolean`.
+
+Cola: `queue: StateFlow<QueueState>` (`items` + `index`); `play(Track)` (la cola pasa a ser solo esa), `playList(tracks, startIndex)`, `enqueue(Track)`, `playNext(Track)`, `removeFromQueue(index)`, `moveInQueue(from,to)`, `playQueueIndex(index)`, `clearQueue()`, `setAutoplay(Boolean)` (`PlayerState.autoplay`). Máximo 100; si se pasa, `QUEUE_FULL`. `unlockPairing()` quita el bloqueo LOCKED.
+
+Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
+`play(Track)`, `pause()`, `resume()`, `seek(sec)`, `next()`, `prev()`, `setVolume(0..100)`, `setStem(BOTH|VOICE|MUSIC)`, `playSaved(id)`, `save(Track)`, `cancelSave(id)`, `deleteSaved(id)`, `setStorageLimitMb(128|256|512|1024)`, `startPairing()`, `stopPairing()`, `revokeDevice(id)`, `revokeAll()`, `suspend search(query)` y `suspend related(track)` (**búsqueda real en YouTube desde la tele**; lanzan `CoreException(code)` con `YT_FAILED` o `NO_NETWORK`), `releaseUi()`, `resumeUi()`, `shutdown()`.
+
+**Posición de reproducción:** `state` no se actualiza en cada cuadro. Trae `positionSec` en el instante `updatedAtMs`; si `playing`, la posición actual es `positionSec + (System.currentTimeMillis() - updatedAtMs)/1000`. La interfaz la calcula ella (así la letra palabra por palabra va fluida sin gastar CPU en el núcleo). El núcleo refresca `state` ~cada 500 ms mientras suena.
+
+**Pantalla encendida:** mientras `state.playing`, la interfaz (C) debe mantener la pantalla encendida (`keepScreenOn`/`FLAG_KEEP_SCREEN_ON`) y quitarlo al pausar.
+
+**Ciclo de vida:** `onStop` de la pantalla → `releaseUi()`; `onStart` → `resumeUi()`. Si no suena nada, el núcleo suelta el reproductor y los buffers. Al cambiar de canción se sueltan los de la anterior.
+
+**Letra** (`LyricsState`): `level` = `word` | `line` | `plain` | `none` | `loading`. `lines[].t` en segundos; `words[]` solo con `word`. `source` = quien respondió; `"phone"` si la mandó el celular (esa gana siempre sobre las de internet). `provider` = proveedor real cuando `source` es un agregador (ver sección 5).
+
+## 3. Códigos de error (texto fijo)
+
+| Código | Cuándo |
+|---|---|
+| `BAD_CODE` | El código de emparejar no coincide |
+| `CODE_EXPIRED` | El código caducó (dura 120 s) |
+| `LOCKED` | 5 intentos fallidos: bloqueado un rato (viene `retryAfterSec`) |
+| `NOT_PAIRING` | La tele no está en la pantalla "Emparejar" |
+| `UNAUTHORIZED` | Mensaje antes de identificarse |
+| `BAD_TOKEN` | Token desconocido o revocado: hay que emparejar de nuevo |
+| `TOO_MANY_DEVICES` | Ya hay 5 celulares emparejados |
+| `NOT_LOCAL` | La conexión no viene de una red privada |
+| `UNSUPPORTED_VERSION` | Versión del protocolo no soportada |
+| `NO_NETWORK` | La tele no tiene red local |
+| `PORT_BUSY` | No se pudo abrir ningún puerto |
+| `BAD_MESSAGE` | JSON roto o campos que faltan |
+| `TOO_BIG` | Línea de más de 64 KB (512 KB si es `lyrics`) |
+| `BAD_ID` | Un `id` que no es un ID de YouTube (11 caracteres A-Z a-z 0-9 _ -) |
+| `QUEUE_FULL` | La cola ya tiene 100 canciones |
+| `BUSY` | Hay otra subida de stem en curso |
+| `NOT_FOUND` | Canción o id que no existe |
+| `YT_FAILED` | No se pudo resolver el video |
+| `PLAYBACK_FAILED` | El reproductor falló |
+| `LYRICS_BAD` | La letra enviada no se pudo leer |
+| `STORAGE_FULL` | Guardadas llegó al límite o queda muy poco disco |
+| `DOWNLOAD_FAILED` | Falló la descarga |
+| `STEM_BAD` | El archivo recibido no coincide en tamaño o hash |
+| `STEM_TOO_BIG` | Un archivo de stem pasa de 25 MB |
+
+## 4. Protocolo tele ↔ celular, versión `v: 1`
+
+### 4.1 Transporte
+- TCP directo. **Un mensaje = un objeto JSON en UNA línea, terminada en `\n`**, UTF-8. Máximo **64 KB por línea**, salvo el mensaje `lyrics`, que puede llegar a **512 KB** (un rap largo con palabra por palabra pasa de 64 KB). Si se pasa, `TOO_BIG` y se cierra. Por eso el lector de líneas admite hasta 512 KB, pero rechaza con `TOO_BIG` cualquier otro tipo de mensaje de más de 64 KB.
+- Todos los mensajes llevan `"t"` (tipo). Opcional `"n"` (número que el emisor elige; la respuesta lo repite).
+- Puerto: 48750; si está ocupado, uno libre (va en el QR y en NSD).
+- Descubrimiento: NSD `_musictv._tcp`, nombre `MusicTV-xxxx`, texto `v=1`. Si NSD falla, el celular escribe la IP a mano (la pantalla "Emparejar" de la tele muestra IP y puerto).
+- Solo acepta conexiones cuyo origen sea de red privada (10.x, 172.16–31.x, 192.168.x, 169.254.x). Si no, `NOT_LOCAL`.
+
+### 4.1b Validación de `id` (seguridad)
+**Todo `id` que llega del celular se valida antes de usarlo**: debe cumplir exactamente `^[A-Za-z0-9_-]{11}$` (ID de YouTube). Si no, error `BAD_ID` y no se hace nada. Ningún `id` se usa jamás para armar una ruta de archivo sin pasar por esa validación; los archivos se nombran con el id ya validado más una extensión fija. Lo mismo vale para `source` (solo `youtube` u `offline`), `part` (solo `voice` o `music`), `mode`, `format`, y para los números (`sec`, `v`, `index`, `seq`, `bytes`: rango y tipo comprobados).
+
+### 4.2 Emparejar y reconectar
+**QR:** `musictv://IP:PUERTO?code=123456`. Código de 6 números, dura 120 s y se renueva solo mientras la pantalla "Emparejar" está abierta. Fuera de esa pantalla no se aceptan códigos (`NOT_PAIRING`).
+
+Primera vez (celular → tele): `{"t":"pair","v":1,"code":"123456","name":"Mi celular","deviceId":"<id estable del celular>"}`
+Respuesta: `{"t":"welcome","v":1,"tvName":"MusicTV-ab12","token":"<64 hex>"}` — **el token solo se manda esta vez.** La tele guarda solo su hash (SHA-256), el nombre y la última vez visto.
+
+Reconectar (sin código): `{"t":"hello","v":1,"token":"<64 hex>","name":"Mi celular"}` → `{"t":"welcome","v":1,"tvName":"MusicTV-ab12"}` o `{"t":"error","code":"BAD_TOKEN"}`.
+
+- **El token se recuerda:** el celular lo guarda y reconecta solo, sin pedir código. El código solo hace falta para el primer emparejado.
+- **Revocar:** en la tele (`revokeDevice(id)` / `revokeAll()`, botón en la pantalla "Emparejar"), o desde el celular con `{"t":"unpair"}`. Después de revocar, `hello` da `BAD_TOKEN`.
+- Máximo 5 celulares; el sexto da `TOO_MANY_DEVICES` (hay que revocar uno).
+- **Bloqueo GLOBAL:** hay un solo contador de códigos malos para toda la tele (no por conexión ni por IP). 5 códigos malos seguidos, vengan de quien vengan → `LOCKED` 60 s para TODOS (se duplica en cada nuevo bloqueo, tope 10 min). Mientras dura, ni siquiera un código correcto se acepta. El contador se pone en cero con un emparejado correcto. Quien tenga la tele en la mano puede quitar el bloqueo con el botón de la pantalla Emparejar (`unlockPairing()`). (Costo conocido: alguien en tu Wi-Fi puede bloquearte el emparejado; no puede entrar.) Aplica solo a `pair`; `hello` con token no cuenta.
+- Antes de `welcome`, cualquier otro mensaje da `UNAUTHORIZED`. Si no llega `pair`/`hello` en 10 s, se cierra.
+- Latido: el celular manda `{"t":"ping"}` cada 15 s → la tele responde `{"t":"pong"}`. 60 s sin nada, se cierra.
+- Se aceptan hasta 2 celulares conectados a la vez.
+
+### 4.3 Comandos del celular
+| Mensaje | Efecto |
+|---|---|
+| `{"t":"play","source":"youtube","id":"<videoId>","title":"…","artist":"…"}` | Reproduce (title/artist son pistas opcionales hasta que la tele resuelva el video). `source:"offline"` = una guardada. |
+| `{"t":"pause"}` / `{"t":"resume"}` | |
+| `{"t":"seek","sec":83.5}` | |
+| `{"t":"next"}` / `{"t":"prev"}` | |
+| `{"t":"volume","v":0-100}` | |
+| `{"t":"stem","mode":"both"\|"voice"\|"music"}` | Solo si hay partes para esa canción; si no, `NOT_FOUND`. |
+| `{"t":"lyrics","id":"<videoId>","format":"json"\|"lrc","text":"…"}` | Guarda la letra de esa canción (gana sobre las de internet). `lrc` = texto LRC normal. `json` = la misma estructura que devuelve `lyrics()` del plugin del celular: `{level, lines:[{t,text,words:[{t,d,text}]}], plain}`. Respuesta: `{"t":"lyricsOk","id":"…","level":"word"}` o error `LYRICS_BAD`. (Si el "JSON v2" de la página es distinto, A lo convierte a esta forma.) |
+| `{"t":"enqueue","source":"youtube","id":"…","title":"…","artist":"…"}` | Agrega al final de la cola (máx. 100; si no, `QUEUE_FULL`). |
+| `{"t":"playNext","source":"youtube","id":"…"}` | La pone justo después de la que suena. |
+| `{"t":"dequeue","index":3}` | Quita ese elemento de la cola. |
+| `{"t":"move","from":3,"to":1}` | Cambia de lugar. |
+| `{"t":"playIndex","index":2}` | Salta a ese elemento de la cola. |
+| `{"t":"clearQueue"}` | Deja solo la que suena. |
+| `{"t":"autoplay","on":true}` | Activa o apaga el autoplay (al acabar la cola, sigue con relacionadas). |
+| `{"t":"unpair"}` | Olvida a este celular. |
+
+### 4.4 Partes separadas (stems), por el mismo canal
+Cada canción tiene hasta 2 archivos: `voice` y `music` (.m4a, 3–5 MB cada uno; tope 25 MB).
+1. `{"t":"stemBegin","id":"<videoId>","part":"voice"|"music","bytes":4200000,"sha256":"<hex>"}` → la tele responde `{"t":"stemReady","id":"…","part":"…"}` o error (`BUSY`, `STEM_TOO_BIG`, `STORAGE_FULL`).
+2. `{"t":"stemChunk","id":"…","part":"…","seq":0,"data":"<base64 de hasta 32 KB>"}` (queda bajo los 64 KB por línea). La tele confirma cada trozo con `{"t":"stemAck","id":"…","part":"…","seq":0}`. **Máximo 8 trozos sin confirmar** a la vez.
+3. `{"t":"stemEnd","id":"…","part":"…"}` → la tele revisa tamaño y SHA-256 y responde `{"t":"stemOk",…}` o `STEM_BAD`.
+Una subida a la vez. Se guarda al lado de la canción; cuenta dentro del límite de Guardadas.
+
+### 4.5 Mensajes de la tele
+`{"t":"state","playing":true,"positionSec":83.5,"durationSec":200,"title":"…","artist":"…","id":"…","volume":80,"stem":"both","stemsAvailable":false,"buffering":false}` — cada ~500 ms **mientras haya un celular conectado y suene algo**; y una vez en cada cambio (pausa, canción nueva, volumen…).
+También `{"t":"queue","index":1,"items":[{"id":"…","title":"…","artist":"…","durationSec":200}]}` cada vez que cambia la cola (máx. 100 elementos). Y: `welcome`, `pong`, `lyricsOk`, `stemReady`, `stemAck`, `stemOk`, `error`:
+`{"t":"error","code":"BAD_CODE","message":"…","n":3,"retryAfterSec":60}` (`n` y `retryAfterSec` solo si aplican).
+
+## 5. Letras en la tele
+Orden: la que mandó el celular → fuentes de internet (palabra → línea → sin tiempos) → "none".
+Fuentes (mismos nombres que el plugin del celular): `BetterLyrics`, `QQ Music`, `Unison`, `LrcLib`, `KuGou`, `YouTube`, y **nuevas (en trabajo):** `LiriQo`, `LyricsPlus`.
+- `LiriQo`: agregador (`api.liriqo-alfarrizi.my.id/v1`). Da palabra/sílaba/línea/sin tiempos. En la respuesta `source:"LiriQo"` y `provider` = el proveedor real (`apple_music_liriqo`, `netease`, `kuwo`, `migu`, `petitlyrics`, `qq_portato`, `kugou_legato`, `lrclib`, `unison_community`, `ytm_line`). Manda `User-Agent` y `X-Client-ID` (obligatorios desde el 7 de enero de 2027). **Condiciones (README):** uso lícito, no saltarse límites, mostrar la fuente/proveedor cuando aplique → la UI debe mostrar `source` y `provider` si existen. **Leí sus Términos de Servicio (actualizados el 5-dic-2026):** vale uso personal y comercial; permiten guardar resultados en caché; exigen `User-Agent` y `X-Client-ID` **juntos** desde el 7-ene-2027 (mandar solo uno es incumplimiento); respetar `429` y `Retry-After`; conservar nombres de proveedor y fuentes; prohíben revender o dar acceso público sin control a la API, falsear cabeceras, rotar IP o ID para evadir límites y el sondeo agresivo; sin garantía de disponibilidad; baneo permanente (sin apelación) solo por abuso grave. Tú decides si guardar o mostrar la letra es legal según las leyes y los términos de terceros (cláusula 9.4): zona gris. Implicación para mí: **una sola petición por canción, nada de reintentos en bucle, caché en disco.**
+- `LyricsPlus`: agregador (`/v2/lyrics/get`, varios espejos). No dice nada de condiciones de uso. **Va de último.**
+- Ambas son zona gris (reúnen letras de Apple, Musixmatch, Spotify sin permiso oficial) y **no están probadas en vivo**.
+- SimpMusic: **fuera por ahora** (no pude comprobar la dirección ni el formato de su API).
+
+## 6. Presupuesto de memoria para la interfaz (C)
+Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90–120 MB (todo estimado, nada medido). Pedido a C: interfaz bajo ~35 MB.
+- **Pedido a C por la GPU Mali-450 (datos reales de la tele):**
+  - El fondo se dibuja **una sola vez** a la resolución de la pantalla (idealmente con color de 16 bits, RGB_565, si se ve bien) y se reutiliza.
+  - Estrellas fugaces: **un solo meteorito a la vez**, invalidando solo su rectángulo (`invalidate(left, top, right, bottom)`), nunca la pantalla entera por cuadro.
+  - **Apagado automático** de la animación si los cuadros por segundo bajan de un umbral (por ejemplo, de ~20) durante unos segundos.
+  - Sin sombras, sin degradados a pantalla completa en cada cuadro, sin capas con transparencia a pantalla completa.
+  - La primera versión de la interfaz debe traer una línea de **diagnóstico con memoria y cuadros por segundo** (hay un ejemplo en la pantalla provisional de B, con `Diag.memoryLine()` de `core`), para que Maycol mande una foto con números reales.
+- Fondo espacial con `Canvas`, pocas estrellas (menos si `lowRam`), 30 cuadros por segundo.
+- Sin blur, sin imágenes más grandes que la pantalla, sin animaciones infinitas aparte del fondo, listas perezosas.
+- Todo usable solo con flechas y OK, foco siempre visible.
+- Miniaturas: una sola caché de ~6 MB que yo expongo (`ThumbCache`, pendiente); no uses Glide/Coil.
+
+## 7. Guardadas
+- La tele tiene **8 GB en total** (el sistema ya usa buena parte). Límite por defecto: el menor entre **512 MB** y **el 20 % del espacio libre**; opciones 128 / 256 / 512 / 1024 MB.
+- Nunca deja menos de **600 MB libres** en la tele.
+- Al llegar al límite no borra nada solo: `STORAGE_FULL` y la UI ofrece "borrar la más antigua". (512 MB ≈ 125 canciones de ~4 MB.)
+- Cuentan dentro del límite: audio, letra y partes separadas.
+
+## Cambios
+- v0.5 (2026-12-15): T1e — `com.google.zxing:core:3.5.3` en `ui` (QR); el workflow ahora genera DOS APK: `MusicTV-debug` y `MusicTV-release` (optimizado con R8, firmado con la llave de debug pública de Android; es el que hay que probar para medir velocidad y memoria reales); caché de Gradle. **Aviso para C:** el APK release usa R8: no usar reflexión para encontrar clases de la interfaz; si C agrega una librería, avisar para ver si necesita reglas en `app/proguard-rules.pro`.
+- v0.4 (2026-12-14): datos reales de la tele (Android 14, 4 núcleos, Mali-450, 8 GB): manifest con `PlaybackService` `mediaPlayback` y `POST_NOTIFICATIONS`; Guardadas por defecto 512 MB (opciones 128–1024 MB, piso de 600 MB libres); pedido gráfico para C; `Diag.memoryLine()` y línea de memoria + cuadros/s en la pantalla provisional.
+- v0.3b (2026-12-14): T1c — esqueleto del proyecto: módulos `:app`, `:core`, `:ui`; `CoreProvider.get(context)` (devuelve el núcleo falso por ahora); la clase de arranque debe ser `com.musictv.ui.MainActivity` (hoy provisional, de B). Sin cambios en el protocolo.
+- v0.3 (2026-12-14): `lyrics` hasta 512 KB; validación estricta de `id` (`BAD_ID`); `LOCKED` global + `unlockPairing()`; cola completa en la API y el protocolo (`queue`, `enqueue`, `playNext`, `dequeue`, `move`, `playIndex`, `clearQueue`, `autoplay`, `playList`, `QUEUE_FULL`); leídos los Términos de LiriQo.
+- v0.2 (2026-12-14): la búsqueda vuelve a ser real en la tele (`search`, `related`) además de poder hacerse desde el celular. La UI (C) decide el teclado en pantalla; el núcleo solo recibe el texto.
+- v0.1 (2026-12-14): contrato inicial (API, protocolo, errores, presupuestos). Interfaz Kotlin en `core/…/api/` + núcleo falso.
