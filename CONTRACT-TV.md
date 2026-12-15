@@ -1,9 +1,12 @@
 # CONTRACT-TV.md — MusicTV (Android TV)
 
-**Versión 0.6 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
+**Versión 0.7 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
 Cada cambio se anota al final en "Cambios".
 
-**Estado de cada cosa:** `[definido]` = el contrato está fijo, el código real aún no existe (hay un núcleo FALSO para probar la interfaz). Nada está compilado ni probado en una TV todavía.
+**Estado de cada cosa (v0.7):**
+- **REAL desde T1g (paso 1):** reproducción (YouTube solo audio, ExoPlayer + NewPipeExtractor), cola, autoplay, `search`, `related`, `releaseUi/resumeUi`, volumen, `storage` (solo el espacio libre/límite; `usedBytes` = 0 hasta el paso 3).
+- **TODAVÍA NO (el núcleo avisa con el error `NOT_READY` por `events` y no hace nada más):** `playSaved`, `save`, `startPairing` (pasos 3 y 4). `lyrics` siempre sale con `level = "none"` (paso 2). `setStem(VOICE|MUSIC)` avisa `NOT_FOUND` (paso 4). `cancelSave`, `deleteSaved`, `stopPairing`, `revokeDevice`, `revokeAll`, `unlockPairing` no hacen nada todavía.
+- Nada está compilado ni probado en una TV todavía: lo confirma el primer build de GitHub y la prueba de Maycol. `CoreProvider.USE_FAKE_CORE = true` devuelve otra vez el núcleo falso (solo para ver la pantalla).
 
 ## Datos reales de la tele de Maycol (foto de "Info del sistema")
 **Android 14** (no 11), **1 GB de RAM**, **4 núcleos**, **GPU Mali-450** (muy débil: poco relleno), **8 GB de almacenamiento en total**, modelo genérico "SMART_TV", firmware 2025-08-21. Todo lo que dice "Android 11" en versiones anteriores se lee como Android 14. Consecuencias:
@@ -49,6 +52,15 @@ Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
 
 **Letra** (`LyricsState`): `level` = `word` | `line` | `plain` | `none` | `loading`. `lines[].t` en segundos; `words[]` solo con `word`. `source` = quien respondió; `"phone"` si la mandó el celular (esa gana siempre sobre las de internet). `provider` = proveedor real cuando `source` es un agregador (ver sección 5).
 
+### 2.1 Cómo se comporta la reproducción real (paso 1)
+
+- **`state.playing`** es lo que el usuario *quiere* (true mientras carga y mientras suena); si está cargando o con la red lenta, `state.buffering` es true. Así el botón no parpadea entre play y pausa. Pasa a false al pausar, al terminar la cola o tras un error sin salida.
+- **Cola:** `play(t)` = cola de una sola canción. `playList(l, i)`: si hay más de 100 se recorta (primeras 100, o 100 desde `i` si `i ≥ 100`) y sale `QUEUE_FULL`. `enqueue`/`playNext` con la cola vacía equivalen a `play`. Con la cola llena (100): `QUEUE_FULL`. `removeFromQueue` de la que suena pasa a la siguiente; si era la última (y no hay autoplay) no queda ninguna actual (`state.track = null`, `queueIndex = -1`). `prev()`: si van más de 3 s o es la primera, vuelve al inicio; si no, la anterior. `next()` en la última: con `autoplay` busca relacionados; sin `autoplay` no hace nada.
+- **Autoplay:** al terminar la última canción, el núcleo pide `related` de YouTube, agrega las que no estén ya en la cola (si se llena, descarta las más viejas ya escuchadas) y sigue. Si no hay nada nuevo, se detiene.
+- **Errores de una canción:** si un formato falla prueba el siguiente (hasta 4); si todos fallan vuelve a pedir la lista a YouTube una vez (las URLs caducan) y sigue desde donde iba; si aún falla: evento `PLAYBACK_FAILED`/`YT_FAILED` y salta a la siguiente de la cola (máximo 3 saltos seguidos; después se detiene con `state.error`). Sin red (`NO_NETWORK`) o con YouTube pidiendo verificación no se salta nada: se detiene y avisa.
+- **Memoria:** buffers de 15–30 s (tope 3 MB), sin video, sin carátula. Con la pantalla oculta (`releaseUi`) y en pausa, a los 60 s se suelta el reproductor y se cierra el servicio; `resume()` o `resumeUi()`+`resume()` lo vuelven a crear y siguen desde la posición guardada (hay una pausa corta mientras se relee YouTube). Mientras suena con la pantalla oculta, la música sigue (servicio en primer plano).
+- **Hilos:** los comandos se pueden llamar desde cualquier hilo (el núcleo los pasa al principal). `search`/`related` son `suspend`.
+
 ## 3. Códigos de error (texto fijo)
 
 | Código | Cuándo |
@@ -73,6 +85,7 @@ Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
 | `YT_FAILED` | No se pudo resolver el video |
 | `PLAYBACK_FAILED` | El reproductor falló |
 | `LYRICS_BAD` | La letra enviada no se pudo leer |
+| `NOT_READY` | Esa función todavía no está hecha en esta versión del núcleo (solo mientras se construye; desaparece al terminar los pasos 2 a 4) |
 | `STORAGE_FULL` | Guardadas llegó al límite o queda muy poco disco |
 | `DOWNLOAD_FAILED` | Falló la descarga |
 | `STEM_BAD` | El archivo recibido no coincide en tamaño o hash |
@@ -165,6 +178,7 @@ Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90
 - Cuentan dentro del límite: audio, letra y partes separadas.
 
 ## Cambios
+- v0.7 (2026-12-15): **T1g — paso 1, reproducción real** (ExoPlayer + NewPipeExtractor v0.27.1, solo audio): `MusicTvCoreImpl`, `TvPlayer`, `PlaybackService` real (MediaSessionService), `CoreProvider` devuelve el núcleo real; código `NOT_READY`; sección 2.1. La API (`api/`) NO cambió salvo la constante `Err.NOT_READY`: C no tiene que tocar nada. Gradle: `android.useAndroidX=true`, media3 1.11.1, NewPipeExtractor, desugaring; reglas R8 nuevas. Sigue SIN COMPILAR.
 - v0.6 (2026-12-15): integrada la `ui/` de Claude C (C3: `MainActivity.kt` + `Vistas.kt`, vistas puras, sin dependencias nuevas; reemplaza la pantalla provisional de B). Tema del manifest: `Theme.Material.NoActionBar.Fullscreen`. Sin cambios en el protocolo ni en la API. Sigue SIN COMPILAR: lo confirma el primer build de GitHub.
 - v0.5 (2026-12-15): T1e — `com.google.zxing:core:3.5.3` en `ui` (QR); el workflow ahora genera DOS APK: `MusicTV-debug` y `MusicTV-release` (optimizado con R8, firmado con la llave de debug pública de Android; es el que hay que probar para medir velocidad y memoria reales); caché de Gradle. **Aviso para C:** el APK release usa R8: no usar reflexión para encontrar clases de la interfaz; si C agrega una librería, avisar para ver si necesita reglas en `app/proguard-rules.pro`.
 - v0.4 (2026-12-14): datos reales de la tele (Android 14, 4 núcleos, Mali-450, 8 GB): manifest con `PlaybackService` `mediaPlayback` y `POST_NOTIFICATIONS`; Guardadas por defecto 512 MB (opciones 128–1024 MB, piso de 600 MB libres); pedido gráfico para C; `Diag.memoryLine()` y línea de memoria + cuadros/s en la pantalla provisional.
