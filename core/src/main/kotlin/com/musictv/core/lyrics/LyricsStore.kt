@@ -11,10 +11,11 @@ import java.io.IOException
 /**
  * Letras que se guardan en la tele:
  *  - las que manda el CELULAR: en disco (`<filesDir>/lyrics/<id>.json`), una por canción, ganan siempre sobre las de internet;
+ *  - las que se copian junto a una canción guardada: dentro de Guardadas (`SavedStore`);
  *  - las de internet: solo en memoria (las últimas 6), para no repetir peticiones al volver a una canción.
  * Los `id` se validan (11 caracteres de YouTube) antes de tocar ningún archivo.
  */
-class LyricsStore(private val dir: File) {
+class LyricsStore(private val dir: File, private val saved: com.musictv.core.saved.SavedStore? = null) {
 
     private val web = object : LinkedHashMap<String, LyricsSource.Result>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsSource.Result>?): Boolean = size > WEB_CACHE
@@ -54,6 +55,18 @@ class LyricsStore(private val dir: File) {
         }
     }
 
+    /** Letra guardada junto a una canción de Guardadas (se copia al guardar, para que suene con letra sin internet). */
+    fun getSaved(id: String): LyricsSource.Result? {
+        val text = saved?.getLyricsJson(id) ?: return null
+        return try {
+            LyricsSource.fromJson(JSONObject(text), "saved")
+        } catch (e: JSONException) {
+            null
+        }
+    }
+
+    fun putSaved(id: String, r: LyricsSource.Result): Boolean = saved?.putLyrics(id, LyricsSource.toJson(r).toString()) ?: false
+
     fun hasPhone(id: String): Boolean = fileOf(id)?.isFile == true
 
     fun deletePhone(id: String) {
@@ -86,14 +99,21 @@ class LyricsStore(private val dir: File) {
 
         /** Resultado de búsqueda -> lo que ve la interfaz. */
         fun toState(id: String, r: LyricsSource.Result): LyricsState {
-            val lines = r.lines.map { l ->
-                LyricsLine(
-                    l.t,
-                    l.text,
-                    if (r.level == "word") l.words?.map { LyricsWord(it.t, it.d, it.text) } else null
-                )
+            val word = r.level == "word"
+            val out = ArrayList<LyricsLine>()
+            for (l in r.lines) {
+                out.add(LyricsLine(l.t, l.text, if (word) l.words?.map { LyricsWord(it.t, it.d, it.text) } else null, l.agent, l.bg))
+                // las voces de fondo (coros) de la línea salen como una línea aparte, marcada `bg`, justo después
+                val bt = l.bgText
+                if (!bt.isNullOrBlank() && !l.bg) {
+                    val bw = l.bgWords
+                    val bt0 = if (bw != null && bw.isNotEmpty()) bw[0].t else l.t
+                    out.add(LyricsLine(bt0, bt, if (word && bw != null) bw.map { LyricsWord(it.t, it.d, it.text) } else null, l.agent, true))
+                }
             }
-            return LyricsState(id, r.level, r.source, r.provider, if (r.level == "plain") emptyList() else lines, r.plain)
+            // por si un coro empieza antes que su principal: orden por tiempo, y a igual tiempo la principal primero
+            val sorted = out.withIndex().sortedWith(compareBy({ it.value.t }, { it.index })).map { it.value }
+            return LyricsState(id, r.level, r.source, r.provider, if (r.level == "plain") emptyList() else sorted, r.plain)
         }
     }
 }

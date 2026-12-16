@@ -37,7 +37,11 @@ object LyricsSource {
         val text: String,
         val words: List<Word>? = null,
         val bgText: String? = null,
-        val bgWords: List<Word>? = null
+        val bgWords: List<Word>? = null,
+        /** Quién canta: "v1", "v2", "v1000" (TTML/Apple), "M"/"F"/"D" (LRC). null = no se sabe. */
+        val agent: String? = null,
+        /** true = esta línea entera es de voces de fondo (solo cuando la letra del celular la manda así). */
+        val bg: Boolean = false
     )
 
     class Credit(val text: String, val url: String, val submitterName: String?, val submitterUrl: String?)
@@ -372,7 +376,7 @@ object LyricsSource {
 
     private fun rounded(d: Double): Double = Math.round(d * 1000.0) / 1000.0
 
-    private fun plainOf(lines: List<Line>): String = lines.joinToString("\n") { it.text }
+    private fun plainOf(lines: List<Line>): String = lines.filter { !it.bg }.joinToString("\n") { it.text }
 
     private fun betterParams(title: String, artist: String, album: String, dur: Double): String {
         val sb = StringBuilder("s=${q(title)}")
@@ -818,6 +822,7 @@ object LyricsSource {
         val lines = ArrayList<Line>()
         var inP = false
         var pBegin: Double? = null
+        var pAgent: String? = null
         var main = ArrayList<Word>()
         var bg = ArrayList<Word>()
         var loose = StringBuilder()
@@ -845,7 +850,9 @@ object LyricsSource {
             when (name) {
                 "p" -> if (!closing && !selfClosing) {
                     inP = true
-                    pBegin = parseTime(attrs(m.groupValues[3])["begin"])
+                    val pa = attrs(m.groupValues[3])
+                    pBegin = parseTime(pa["begin"])
+                    pAgent = cleanAgent(pa["agent"])
                     main = ArrayList()
                     bg = ArrayList()
                     loose = StringBuilder()
@@ -864,7 +871,8 @@ object LyricsSource {
                                 t, text,
                                 if (main.isEmpty()) null else main.toList(),
                                 bgText.ifEmpty { null },
-                                if (bg.isEmpty()) null else bg.toList()
+                                if (bg.isEmpty()) null else bg.toList(),
+                                pAgent
                             )
                         )
                     }
@@ -989,6 +997,20 @@ object LyricsSource {
 
     private val LRC_ENH_TAG = Regex("<(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?>")
 
+    /** Quién canta: solo ids cortos y sencillos ("v1", "v2", "v1000", "M", "F", "D"...). Cualquier otra cosa -> null. */
+    private val AGENT_RE = Regex("^[A-Za-z0-9_-]{1,16}$")
+
+    fun cleanAgent(raw: String?): String? {
+        val a = raw?.trim() ?: return null
+        return if (AGENT_RE.matches(a)) a else null
+    }
+
+    /** Al principio del texto de una línea de LRC: `v1:`, `v2:`, `M:`, `F:`, `D:` (cantante). */
+    private val LRC_AGENT = Regex("^(?:([vV]\\d{1,4})\\s*:|([MFDmfd])\\s*:(?=\\s|<|$))\\s*")
+
+    /** `[bg: ...]` = voces de fondo de la línea anterior. */
+    private val LRC_BG = Regex("^\\[bg\\s*:(.*)]$", RegexOption.IGNORE_CASE)
+
     private fun tagSeconds(m: MatchResult): Double {
         val frac = m.groupValues[3]
         val f = if (frac.isEmpty()) 0.0 else frac.toDouble() / Math.pow(10.0, frac.length.toDouble())
@@ -1001,9 +1023,39 @@ object LyricsSource {
      */
     fun parseLrcEnhanced(text: String): List<Line> {
         val out = ArrayList<Line>()
+
+        /** Texto con marcas `<mm:ss.xx>` -> palabras (la duración llega hasta la marca siguiente; la última se completa luego). */
+        fun wordsOf(rest: String): List<Word> {
+            val tags = LRC_ENH_TAG.findAll(rest).toList()
+            val ws = ArrayList<Word>()
+            for ((i, tg) in tags.withIndex()) {
+                val end = if (i + 1 < tags.size) tags[i + 1].range.first else rest.length
+                val txt = rest.substring(tg.range.last + 1, end)
+                if (txt.isEmpty()) continue
+                val start = tagSeconds(tg)
+                val d = if (i + 1 < tags.size) maxOf(0.0, tagSeconds(tags[i + 1]) - start) else 0.0
+                ws.add(Word(start, d, txt))
+            }
+            return ws
+        }
+
         for (raw in text.split('\n')) {
-            val line = raw.trim().trimStart('﻿')
+            val line = raw.trim().trimStart('\uFEFF')
             if (line.isEmpty()) continue
+
+            // [bg: ...] sin tiempo propio: son las voces de fondo de la línea anterior
+            val bgm = LRC_BG.find(line)
+            if (bgm != null) {
+                val prev = out.lastOrNull() ?: continue
+                val body = bgm.groupValues[1].trim()
+                val bw = if (LRC_ENH_TAG.containsMatchIn(body)) wordsOf(body) else emptyList()
+                val bgText = tidy(if (bw.isNotEmpty()) bw.joinToString("") { it.text } else body)
+                if (bgText.isNotEmpty()) {
+                    out[out.size - 1] = Line(prev.t, prev.text, prev.words, bgText, if (bw.isEmpty()) null else bw, prev.agent, prev.bg)
+                }
+                continue
+            }
+
             val times = ArrayList<Double>()
             var pos = 0
             while (true) {
@@ -1015,39 +1067,49 @@ object LyricsSource {
                 pos = m.range.last + 1
             }
             if (times.isEmpty()) continue
-            val rest = line.substring(pos)
-            val tags = LRC_ENH_TAG.findAll(rest).toList()
-            if (tags.isEmpty()) {
+            var rest = line.substring(pos)
+
+            // cantante al principio ("v1: ", "M: ")
+            var agent: String? = null
+            val am = LRC_AGENT.find(rest.trimStart())
+            if (am != null) {
+                val a = am.groupValues[1].ifEmpty { am.groupValues[2] }
+                agent = if (a.length == 1) a.uppercase() else a.lowercase()
+                rest = rest.trimStart().substring(am.range.last + 1)
+            }
+
+            if (!LRC_ENH_TAG.containsMatchIn(rest)) {
                 val content = rest.trim()
                 if (content.isEmpty()) continue
-                for (t in times) out.add(Line(t, content))
+                for (t in times) out.add(Line(t, content, null, null, null, agent))
                 continue
             }
-            // palabras: el texto que sigue a cada marca, hasta la próxima
-            val ws = ArrayList<Word>()
-            for ((i, tg) in tags.withIndex()) {
-                val end = if (i + 1 < tags.size) tags[i + 1].range.first else rest.length
-                val txt = rest.substring(tg.range.last + 1, end)
-                if (txt.isEmpty()) continue
-                val start = tagSeconds(tg)
-                val d = if (i + 1 < tags.size) maxOf(0.0, tagSeconds(tags[i + 1]) - start) else 0.0
-                ws.add(Word(start, d, txt))
-            }
+            val ws = wordsOf(rest)
             val content = tidy(ws.joinToString("") { it.text })
             if (content.isEmpty()) continue
-            for (t in times) out.add(Line(t, content, ws.map { Word(it.t, it.d, it.text) }))
+            for (t in times) out.add(Line(t, content, ws.map { Word(it.t, it.d, it.text) }, null, null, agent))
         }
         out.sortBy { it.t }
         // la última palabra de cada línea dura hasta donde empieza la siguiente (con tope), porque el LRC no trae su final
         for (i in out.indices) {
-            val ws = out[i].words ?: continue
-            val last = ws.lastOrNull() ?: continue
-            if (last.d > 0.0) continue
-            val nextT = if (i + 1 < out.size) out[i + 1].t else last.t + 1.0
-            val lastD = (nextT - last.t).coerceIn(0.3, 5.0)
-            val fixed = ArrayList<Word>(ws.dropLast(1))
-            fixed.add(Word(last.t, lastD, last.text))
-            out[i] = Line(out[i].t, out[i].text, fixed, out[i].bgText, out[i].bgWords)
+            val l = out[i]
+            val ws = l.words
+            var fixed: List<Word>? = ws
+            if (ws != null) {
+                val last = ws.lastOrNull()
+                if (last != null && last.d <= 0.0) {
+                    val nextT = if (i + 1 < out.size) out[i + 1].t else last.t + 1.0
+                    val lastD = (nextT - last.t).coerceIn(0.3, 5.0)
+                    fixed = ws.dropLast(1) + Word(last.t, lastD, last.text)
+                }
+            }
+            val bws = l.bgWords
+            var bfixed: List<Word>? = bws
+            if (bws != null) {
+                val last = bws.lastOrNull()
+                if (last != null && last.d <= 0.0) bfixed = bws.dropLast(1) + Word(last.t, 0.8, last.text)
+            }
+            if (fixed !== ws || bfixed !== bws) out[i] = Line(l.t, l.text, fixed, l.bgText, bfixed, l.agent, l.bg)
         }
         return out
     }
@@ -1098,17 +1160,22 @@ object LyricsSource {
                 wordCount += words?.size ?: 0
                 if (wordCount > MAX_WORDS) return null
                 val bgWords = readWords(l.optJSONArray("bgWords"))
-                val bg = str(l, "bgText").ifBlank { null }
-                lines.add(Line(t, txt, words, bg, bgWords))
+                wordCount += bgWords?.size ?: 0
+                if (wordCount > MAX_WORDS) return null
+                val bgText = str(l, "bgText").trim().ifBlank { null }
+                val agent = cleanAgent(str(l, "agent").ifBlank { null })
+                val isBg = l.optBoolean("bg", false)
+                lines.add(Line(t, txt, words, bgText, bgWords, agent, isBg))
             }
         }
         lines.sortBy { it.t }
         val plain = str(o, "plain").trim()
         val src = str(o, "source").ifBlank { source }
+        val prov = str(o, "provider").ifBlank { null }
         return when {
             lines.isNotEmpty() -> {
                 val level = if (lines.any { !it.words.isNullOrEmpty() }) "word" else "line"
-                Result(level, src, lines, plain.ifEmpty { plainOf(lines) })
+                Result(level, src, lines, plain.ifEmpty { plainOf(lines) }, null, prov)
             }
             plain.isNotEmpty() -> Result("plain", src, emptyList(), plain)
             else -> null
@@ -1156,6 +1223,8 @@ object LyricsSource {
             if (l.words != null) lo.put("words", wordsJson(l.words))
             if (l.bgText != null) lo.put("bgText", l.bgText)
             if (l.bgWords != null) lo.put("bgWords", wordsJson(l.bgWords))
+            if (l.agent != null) lo.put("agent", l.agent)
+            if (l.bg) lo.put("bg", true)
             arr.put(lo)
         }
         o.put("lines", arr)
