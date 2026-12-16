@@ -119,6 +119,16 @@ class TvPlayer private constructor(appContext: Context) {
         player.prepare()
     }
 
+    /** Carga un archivo guardado en la tele (sin internet) y empieza (o deja en pausa) desde `startMs`. */
+    fun loadFile(file: java.io.File, title: String, artist: String, startMs: Long, play: Boolean) {
+        val md = MediaMetadata.Builder().setTitle(title)
+        if (artist.isNotBlank()) md.setArtist(artist)
+        val item = MediaItem.Builder().setUri(Uri.fromFile(file)).setMediaMetadata(md.build()).build()
+        player.setMediaItem(item, startMs.coerceAtLeast(0L))
+        player.playWhenReady = play
+        player.prepare()
+    }
+
     /** Detiene y vacía el audio actual (el reproductor sigue vivo, sin buffers). */
     fun stopAndClear() {
         player.stop()
