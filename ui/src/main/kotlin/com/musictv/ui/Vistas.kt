@@ -59,7 +59,12 @@ class Meteoro(c: Context) : View(c) {
         val ancho = (parent as View).width
         translationX = ancho * floatArrayOf(.05f, .55f, .3f)[turno % 3]
         translationY = 20f + 40f * (turno % 3); alpha = 1f; turno++
-        animate().translationXBy(ancho * .2f).translatio/** Reloj propio de la letra: se ACERCA poco a poco a la posición real (llega ~2 veces por segundo) para que no salte. */
+        animate().translationXBy(ancho * .2f).translationYBy(ancho * .093f).setDuration(duracion)
+            .withEndAction { alpha = 0f; empezar() }
+    }
+}
+
+/** Reloj propio de la letra: se ACERCA poco a poco a la posición real (llega ~2 veces por segundo) para que no salte. */
 class RelojLetra {
     private var base = 0.0; private var t0 = 0L; private var sonando = false; private var id: String? = null
     fun ahora(): Double = if (sonando) base + (SystemClock.elapsedRealtime() - t0) / 1000.0 else base
@@ -262,11 +267,6 @@ class Icono(c: Context, private val tipo: Int, private val col: Int) : View(c) {
             1 -> { p.style = Paint.Style.FILL; ph.reset(); ph.moveTo(s * .28f, s * .12f); ph.lineTo(s * .72f, s * .12f); ph.lineTo(s * .72f, s * .88f); ph.lineTo(s * .5f, s * .68f); ph.lineTo(s * .28f, s * .88f); ph.close(); c.drawPath(ph, p) }
             else -> { p.style = Paint.Style.STROKE; c.drawRoundRect(s * .3f, s * .08f, s * .7f, s * .92f, 6 * dens, 6 * dens, p); p.style = Paint.Style.FILL; c.drawCircle(s * .5f, s * .78f, 2.5f * dens, p) }
         }
-    }
-}
-         }
-        }
-        if (sonando()) postInvalidateDelayed(if (rapido) 40 else 250)
     }
 }
 val ROSA = Color.parseColor("#F2A6D8")
