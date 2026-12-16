@@ -17,3 +17,7 @@ Los avisos `NOT_READY` (guardar, emparejar) salen como "Esa función todavía no
 C5: miniaturas en todas las listas (buscar, guardadas, cola, relacionadas); los errores salen con su código entre paréntesis, p. ej. "No se pudo abrir ese video. (YT_FAILED)", y el error de reproducción se ve en rojo en el reproductor.
 
 C6: la letra solo se muestra si su trackId es el de la canción que suena (con letras reales de B, T1h). Marca del medidor: UI-C6.
+
+C7: letra de tamaño fijo (las largas bajan de renglón), sin tiempos baja repartida con la canción, reloj propio que se acerca poco a poco (RelojLetra), línea actual con histéresis, redibujo al ritmo de la pantalla; con el foco en la letra: OK cambia el color (5 modos), ◀ ▶ ajusta la sincronía (guardado). Pestañas: se eligen con OK. Barra de tiempo con foco: ◀ ▶ adelanta/atrasa (5 s, 15 s si se mantiene). Atrás en el inicio pregunta y al repetir cierra y detiene todo. Meteoros encima de todo, más largos y se reintentan a los 60 s. Inicio con tarjetas con iconos. Marca: UI-C7.
+
+C8 (sobre T1i, contrato v0.9): botón "Descargar" junto a Vol −/Vol + (cambia a "Bajando N%" y "Guardada ✓"; al pulsarlo ya guardada/bajando ofrece borrar/cancelar). Dúos: cada cantante (agent) con su color (el primero usa el color elegido); los coros (bg) no son la línea actual. Marca: UI-C8.
