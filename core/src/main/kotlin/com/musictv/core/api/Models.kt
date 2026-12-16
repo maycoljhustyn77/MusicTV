@@ -42,8 +42,19 @@ data class QueueState(val items: List<Track> = emptyList(), val index: Int = -1)
 
 data class LyricsWord(val t: Double, val d: Double, val text: String)
 
-/** Una línea. `t` en segundos desde el inicio de la canción. `words` solo si el nivel es "word". */
-data class LyricsLine(val t: Double, val text: String, val words: List<LyricsWord>? = null)
+/**
+ * Una línea. `t` en segundos desde el inicio de la canción. `words` solo si el nivel es "word".
+ * `agent` = quién canta (ids de TTML/Apple como "v1", "v2", "v1000", o "M"/"F"/"D" de algunos LRC), o null si no se sabe.
+ * `bg` = true si es una línea de VOCES DE FONDO / coros: el núcleo la pone justo después de su línea principal
+ * (mismo `agent`); la interfaz puede mostrarla más chica o en paralelo a la principal.
+ */
+data class LyricsLine(
+    val t: Double,
+    val text: String,
+    val words: List<LyricsWord>? = null,
+    val agent: String? = null,
+    val bg: Boolean = false
+)
 
 /**
  * La letra de la canción que suena.
