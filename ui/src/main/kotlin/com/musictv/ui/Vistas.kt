@@ -60,101 +60,152 @@ class Meteoro(c: Context) : View(c) {
     }
 }
 
-/** Letra: línea anterior, actual (coloreada por palabra) y siguiente, sobre un panel opaco.
- *  Los renglones y las medidas se calculan UNA vez por línea (en preparar), no en onDraw. */
+/** Letra a la izquierda, varias líneas (como YouTube Music). Medidas y renglones: UNA vez por línea (preparar). */
 class Letra(c: Context, private val posicion: () -> Double, private val sonando: () -> Boolean) : View(c) {
     var datos = LyricsState()
         set(v) { field = v; plano = v.plain.lines(); clave = -2; invalidate() }
     private var plano: List<String> = emptyList()
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT_BOLD }
-    private val panel = Paint().apply { color = Color.parseColor("#100C30") }
-    // caché de la línea actual
+    private val dens = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.LEFT }
+    private val fondo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#100C30") }
+    private val linea = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * dens; color = Color.parseColor("#3A2F8F") }
+    private val marco = RectF()
+    private val colores = intArrayOf(Color.parseColor("#4B4380"), Color.parseColor("#6D65A0"), 0, Color.parseColor("#8A82B8"), Color.parseColor("#6D65A0"), Color.parseColor("#4B4380"))
+    private val factor = floatArrayOf(.58f, .65f, 1f, .65f, .58f, .52f)
+    private val tx = Array(6) { "" }
+    private val tam = FloatArray(6)
     private var clave = -2
-    private var tPrev = 0f; private var tAct = 0f; private var tNext = 0f
-    private var textoPrev = ""; private var textoAct = ""; private var textoNext = ""
-    private var anchos = FloatArray(0)
-    private var ini = IntArray(0)          // ini[k] = primera palabra del renglón k; ini[n] = total
-    private var anchoFila = FloatArray(0)
+    private var anchos = FloatArray(0); private var ini = IntArray(0); private var anchoFila = FloatArray(0)
+    private var g = 0f; private var margen = 0f; private var altoAct = 0f
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { clave = -2 }
 
     private fun ajustar(s: String, t: Float): Float {
         p.textSize = t
-        val m = p.measureText(s)
-        return if (m > width * .94f) t * width * .94f / m else t
+        val m = p.measureText(s); val ok = width - 2 * margen
+        return if (m > ok) t * ok / m else t
     }
 
     private fun preparar(i: Int, modoPlano: Boolean) {
-        clave = i
-        val g = height * .16f
+        clave = i; g = height * .082f; margen = width * .05f
         val l = datos.lines
-        if (modoPlano) {
-            textoPrev = plano.getOrElse(i - 1) { "" }; textoAct = plano.getOrElse(i) { "" }; textoNext = plano.getOrElse(i + 1) { "" }
-        } else {
-            textoPrev = l.getOrNull(i - 1)?.text ?: ""; textoAct = l.getOrNull(i)?.text ?: ""; textoNext = l.getOrNull(i + 1)?.text ?: ""
-        }
-        tPrev = ajustar(textoPrev, g * .55f); tNext = ajustar(textoNext, g * .6f); tAct = ajustar(textoAct, if (modoPlano) g * .7f else g)
+        for (k in 0..5) { val j = i - 2 + k; tx[k] = if (modoPlano) plano.getOrElse(j) { "" } else (l.getOrNull(j)?.text ?: "") }
         val w = if (modoPlano) null else l.getOrNull(i)?.words
-        if (datos.level == "word" && w != null) {
+        val porPalabra = datos.level == "word" && w != null
+        for (k in 0..5) tam[k] = if (k == 2 && porPalabra) g else ajustar(tx[k], g * factor[k])
+        if (porPalabra) {
             p.textSize = g
-            anchos = FloatArray(w.size) { p.measureText(w[it].text) }
+            anchos = FloatArray(w!!.size) { p.measureText(w[it].text) }
             val starts = ArrayList<Int>(); starts.add(0)
-            var x = 0f
-            for (k in w.indices) {
-                if (x + anchos[k] > width * .94f && x > 0) { starts.add(k); x = 0f }
-                x += anchos[k]
-            }
-            starts.add(w.size)
-            ini = starts.toIntArray()
+            var x = 0f; val ok = width - 2 * margen
+            for (k in w.indices) { if (x + anchos[k] > ok && x > 0) { starts.add(k); x = 0f }; x += anchos[k] }
+            starts.add(w.size); ini = starts.toIntArray()
             anchoFila = FloatArray(ini.size - 1) { r -> var s = 0f; for (k in ini[r] until ini[r + 1]) s += anchos[k]; s }
-        } else ini = IntArray(0)
+            altoAct = (ini.size - 1) * g * 1.2f
+        } else { ini = IntArray(0); altoAct = g * 1.2f }
+    }
+
+    private fun lin(c: Canvas, k: Int, y: Float) {
+        if (tx[k].isEmpty() || y < 0 || y > height) return
+        p.textSize = tam[k]; p.color = colores[k]; c.drawText(tx[k], margen, y, p)
     }
 
     override fun onDraw(c: Canvas) {
-        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), panel)
-        val g = height * .16f
-        val t = posicion()
-        val d = datos
+        marco.set(1f, 1f, width - 1f, height - 1f)
+        c.drawRoundRect(marco, 14 * dens, 14 * dens, fondo); c.drawRoundRect(marco, 14 * dens, 14 * dens, linea)
+        val t = posicion(); val d = datos
         var rapido = false
-        if (d.level == "loading") fijo(c, "Buscando letra…", g * .7f, Color.WHITE)
-        else if (d.level == "none" || (d.level != "plain" && d.lines.isEmpty())) fijo(c, "Sin letra", g * .7f, Color.LTGRAY)
-        else {
+        if (d.level == "loading" || d.level == "none" || (d.level != "plain" && d.lines.isEmpty())) {
+            p.textSize = height * .06f; p.color = Color.LTGRAY
+            c.drawText(if (d.level == "loading") "Buscando letra…" else "Sin letra", width * .05f, height * .5f, p)
+        } else {
             val modoPlano = d.level == "plain"
             val i = if (modoPlano) (t / 4).toInt().coerceIn(0, maxOf(0, plano.size - 1)) else d.lines.indexOfLast { it.t <= t }
-            if (i != clave || width == 0) preparar(i, modoPlano)
-            if (modoPlano) {
-                dibuja(c, textoPrev, tPrev, .22f, Color.GRAY); dibuja(c, textoAct, tAct, .5f, Color.WHITE); dibuja(c, textoNext, tNext, .78f, Color.LTGRAY)
+            if (i != clave || g == 0f) preparar(i, modoPlano)
+            val yc = height * .42f - altoAct / 2
+            val y1 = yc - g * .25f
+            lin(c, 0, y1 - g * .95f); lin(c, 1, y1)
+            val y3 = yc + altoAct + g * .7f
+            lin(c, 3, y3); lin(c, 4, y3 + g * .9f); lin(c, 5, y3 + g * 1.75f)
+            if (ini.isEmpty()) {
+                if (tx[2].isNotEmpty()) { p.textSize = tam[2]; p.color = if (modoPlano) Color.WHITE else AMARILLO; c.drawText(tx[2], margen, yc + g * .95f, p) }
             } else {
-                dibuja(c, textoPrev, tPrev, .14f, Color.GRAY); dibuja(c, textoNext, tNext, .9f, Color.LTGRAY)
-                if (ini.isEmpty()) dibuja(c, textoAct, tAct, .48f, AMARILLO)
-                else {
-                    rapido = true
-                    val w = d.lines[i].words!!
-                    p.textSize = g; p.textAlign = Paint.Align.LEFT
-                    val n = ini.size - 1
-                    for (r in 0 until n) {
-                        var px = (width - anchoFila[r]) / 2
-                        val y = height * .5f + (r - (n - 1) / 2f) * g * 1.15f
-                        for (k in ini[r] until ini[r + 1]) {
-                            val a = anchos[k]
-                            p.color = Color.WHITE; c.drawText(w[k].text, px, y, p)
-                            val parte = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat()
-                            if (parte > 0f) {
-                                c.save(); c.clipRect(px, y - g, px + a * parte, y + g * .4f)
-                                p.color = AMARILLO; c.drawText(w[k].text, px, y, p); c.restore()
-                            }
-                            px += a
-                        }
+                rapido = true
+                val w = d.lines[i].words!!
+                p.textSize = g
+                for (r in 0 until ini.size - 1) {
+                    var px = margen; val y = yc + g * .95f + r * g * 1.2f
+                    for (k in ini[r] until ini[r + 1]) {
+                        val a = anchos[k]
+                        p.color = Color.WHITE; c.drawText(w[k].text, px, y, p)
+                        val parte = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat()
+                        if (parte > 0f) { c.save(); c.clipRect(px, y - g, px + a * parte, y + g * .4f); p.color = AMARILLO; c.drawText(w[k].text, px, y, p); c.restore() }
+                        px += a
                     }
                 }
             }
         }
         if (sonando()) postInvalidateDelayed(if (rapido) 40 else 250)
     }
-    private fun dibuja(c: Canvas, s: String, tam: Float, alto: Float, color: Int) {
-        p.textSize = tam; p.color = color; p.textAlign = Paint.Align.CENTER
-        c.drawText(s, width / 2f, height * alto + tam * .35f, p)
+}
+val ROSA = Color.parseColor("#F2A6D8")
+/** Botón redondo con icono dibujado (sin imágenes). tipo: 0 anterior, 1 play, 2 pausa, 3 siguiente. */
+class Redondo(c: Context, var tipo: Int, private val grande: Boolean) : View(c) {
+    private val dens = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ph = Path()
+    init { isFocusable = true; isClickable = true; setOnFocusChangeListener { v, f -> v.scaleX = if (f) 1.12f else 1f; v.scaleY = v.scaleX; v.invalidate() } }
+    override fun onMeasure(w: Int, h: Int) { val s = (dens * (if (grande) 76 else 60)).toInt(); setMeasuredDimension(s, s) }
+    override fun onDraw(c: Canvas) {
+        val cx = width / 2f; val r = cx - 8 * dens
+        if (isFocused) { p.style = Paint.Style.STROKE; p.strokeWidth = 3 * dens; p.color = ROSA; c.drawCircle(cx, cx, r + 4 * dens, p) }
+        p.style = Paint.Style.FILL
+        p.color = if (grande) AMARILLO else if (isFocused) Color.parseColor("#5B48B0") else Color.parseColor("#1D1646")
+        c.drawCircle(cx, cx, r, p)
+        p.color = if (grande) Color.parseColor("#17123A") else Color.WHITE
+        val s = r * .42f; ph.reset()
+        when (tipo) {
+            1 -> { ph.moveTo(cx - s * .7f, cx - s); ph.lineTo(cx - s * .7f, cx + s); ph.lineTo(cx + s, cx); ph.close(); c.drawPath(ph, p) }
+            2 -> { c.drawRect(cx - s * .8f, cx - s, cx - s * .2f, cx + s, p); c.drawRect(cx + s * .2f, cx - s, cx + s * .8f, cx + s, p) }
+            3 -> { ph.moveTo(cx - s, cx - s); ph.lineTo(cx - s, cx + s); ph.lineTo(cx + s * .6f, cx); ph.close(); c.drawPath(ph, p); c.drawRect(cx + s * .7f, cx - s, cx + s, cx + s, p) }
+            else -> { ph.moveTo(cx + s, cx - s); ph.lineTo(cx + s, cx + s); ph.lineTo(cx - s * .6f, cx); ph.close(); c.drawPath(ph, p); c.drawRect(cx - s, cx - s, cx - s * .7f, cx + s, p) }
+        }
     }
-    private fun fijo(c: Canvas, s: String, tam: Float, color: Int) = dibuja(c, s, tam, .5f, color)
+}
+/** Barra de tiempo fina, redonda y con un puntito. */
+class BarraT(c: Context) : View(c) {
+    private val dens = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val r = RectF()
+    var frac = 0f
+        set(v) { if (v != field) { field = v; invalidate() } }
+    override fun onDraw(c: Canvas) {
+        val y = height / 2f; val h = 3 * dens; val w = width.toFloat()
+        p.color = Color.parseColor("#2A226C"); r.set(0f, y - h, w, y + h); c.drawRoundRect(r, h, h, p)
+        p.color = AMARILLO; r.set(0f, y - h, w * frac, y + h); c.drawRoundRect(r, h, h, p)
+        p.color = Color.WHITE; c.drawCircle((w * frac).coerceIn(7 * dens, w - 7 * dens), y, 7 * dens, p)
+    }
+}
+/** Carátula cuadrada con esquinas redondas; si no hay foto, dibuja el planeta. */
+class Caratula(c: Context) : View(c) {
+    private val dens = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val clip = Path(); private val r = RectF()
+    var img: Bitmap? = null
+        set(v) { field = v; invalidate() }
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); r.set(0f, 0f, w, w)
+        clip.reset(); clip.addRoundRect(r, 14 * dens, 14 * dens, Path.Direction.CW)
+        c.save(); c.clipPath(clip)
+        val b = img
+        if (b != null) c.drawBitmap(b, null, r, p) else {
+            p.color = Color.parseColor("#2A226C"); c.drawRect(r, p)
+            p.color = Color.parseColor("#3B2F8F"); c.drawCircle(w / 2, w * .45f, w * .35f, p)
+            p.color = Color.parseColor("#4A3CA6"); c.drawCircle(w / 2, w * .45f, w * .28f, p)
+            p.color = Color.parseColor("#1D1646"); c.drawRect(0f, w * .78f, w, w, p)
+        }
+        c.restore()
+        p.style = Paint.Style.STROKE; p.strokeWidth = 2 * dens; p.color = Color.parseColor("#3A2F8F"); c.drawPath(clip, p); p.style = Paint.Style.FILL
+    }
 }
 val AMARILLO = Color.parseColor("#FFD54A")
