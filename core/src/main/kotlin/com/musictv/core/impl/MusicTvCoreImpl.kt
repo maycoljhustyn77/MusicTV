@@ -12,6 +12,7 @@ import com.musictv.core.api.*
 import com.musictv.core.lyrics.LyricsSource
 import com.musictv.core.lyrics.LyricsStore
 import com.musictv.core.lyrics.TitleClean
+import com.musictv.core.saved.SavedStore
 import com.musictv.core.yt.YoutubeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -22,13 +23,15 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 /**
  * Núcleo REAL de MusicTV. Paso 1: reproducción (YouTube solo audio con NewPipeExtractor + ExoPlayer), cola, autoplay,
- * búsqueda y relacionados. Paso 2: letras (8 fuentes de internet + la que manda el celular). Guardadas y emparejado
- * con el celular todavía NO están (pasos 3 y 4): esos comandos avisan con el error NOT_READY y no hacen nada más.
+ * búsqueda y relacionados. Paso 2: letras (8 fuentes de internet + la que manda el celular). Paso 3: Guardadas
+ * (bajar el audio a la tele con límite de espacio y oírlo sin internet). El emparejado con el celular todavía NO
+ * está (paso 4): esos comandos avisan con el error NOT_READY y no hacen nada más.
  *
  * Hilos: todo el estado se toca SOLO en el hilo principal (los comandos de afuera se pasan al principal si hace falta).
  * Lo lento (leer YouTube) corre en `net` (2 hilos) y vuelve al principal; un contador `gen` descarta respuestas viejas.
@@ -39,7 +42,13 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-net").apply { isDaemon = true } }
     private val lyricsExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-lyrics-job").apply { isDaemon = true } }
-    private val store = LyricsStore(File(app.filesDir, "lyrics"))
+    private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-disk").apply { isDaemon = true } }
+    private val dlExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-download").apply { isDaemon = true } } // una descarga a la vez
+    private val tokens = ConcurrentHashMap<String, SavedStore.CancelToken>()
+    @Volatile
+    private var storageLimitMb = 0    // 0 = automático
+    private val savedStore = SavedStore(File(app.filesDir, "saved"), MIN_FREE_BYTES) { extra -> usedTotal() + extra <= limitBytes() }
+    private val store = LyricsStore(File(app.filesDir, "lyrics"), savedStore)
     private val clientId: String
 
     // ---------- flujos que ve la interfaz ----------
@@ -81,7 +90,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var tickPosted = false
     private var idlePosted = false
     private var releasing: TvPlayer? = null
-    private var storageLimitMb = 0    // 0 = automático
+    private var playingLocal = false  // la canción actual suena desde un archivo guardado en la tele
     private var lyricsGen = 0         // sube con cada búsqueda de letra nueva (o letra del celular): respuestas viejas se descartan
     private var lyricsJob: Future<*>? = null
 
@@ -124,13 +133,15 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             prefs.edit().putString("client_id", cid).apply()
         }
         clientId = cid
+        val lim = prefs.getInt("storage_mb", 0)
+        storageLimitMb = if (lim in STORAGE_OPTIONS) lim else 0
         try {
             val ver = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "0"
             LyricsSource.userAgent = "MusicTV/$ver (Android TV)"
         } catch (e: Exception) {
             Log.w(TAG, "No pude leer la versión de la app", e)
         }
-        onMain { refreshStorage() }
+        onMain { refreshSaved() }
     }
 
     // ===================== reproducción =====================
@@ -318,19 +329,131 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         if (mode != StemMode.BOTH) emitError(Err.NOT_FOUND, "Todavía no hay partes separadas para esta canción.")
     }
 
-    // ===================== guardadas, emparejado (pasos 3 y 4: todavía no) =====================
+    // ===================== guardadas (paso 3) =====================
 
-    override fun playSaved(id: String) = onMain { notReady("Guardadas") }
-    override fun save(track: Track) = onMain { notReady("Guardadas") }
-    override fun cancelSave(id: String) {}
-    override fun deleteSaved(id: String) {}
+    override fun playSaved(id: String) = onMain {
+        if (!ID_RE.matches(id)) return@onMain badId()
+        val it = savedStore.get(id)
+        if (it == null) {
+            emitError(Err.NOT_FOUND, "Esa canción ya no está guardada.")
+            refreshSaved()
+            return@onMain
+        }
+        items.clear()
+        items.add(toTrack(it))
+        index = 0
+        startCurrent(0L)
+    }
+
+    override fun save(track: Track) = onMain {
+        if (!valid(track)) return@onMain badId()
+        val id = track.id
+        if (tokens.containsKey(id)) return@onMain // ya se está bajando (o está en fila)
+        if (_saved.value.any { it.track.id == id }) return@onMain // ya está guardada
+        val st = _storage.value
+        val free = try { StatFs(app.filesDir.path).availableBytes } catch (e: Exception) { Long.MAX_VALUE }
+        if ((st.limitBytes > 0 && st.usedBytes >= st.limitBytes) || free - MIN_FREE_BYTES <= 0L) {
+            return@onMain emitError(Err.STORAGE_FULL, "No hay espacio en Guardadas. Borra alguna canción o sube el límite.")
+        }
+        val token = SavedStore.CancelToken()
+        tokens[id] = token
+        _downloads.value = _downloads.value + (id to 0)
+        dlExec.execute {
+            var err: Throwable? = null
+            try {
+                token.check()
+                val p = YoutubeSource.playable(id)
+                var last = -1
+                savedStore.download(track, p, token) { pct ->
+                    if (pct != last) {
+                        last = pct
+                        main.post { if (tokens[id] === token) _downloads.value = _downloads.value + (id to pct) }
+                    }
+                }
+            } catch (t: Throwable) {
+                err = t
+            }
+            val e = err
+            main.post { onSaveDone(id, token, e) }
+        }
+    }
+
+    private fun onSaveDone(id: String, token: SavedStore.CancelToken, e: Throwable?) {
+        if (tokens[id] !== token) { // se canceló o se borró mientras tanto: ya no cuenta
+            refreshSaved()
+            return
+        }
+        tokens.remove(id)
+        _downloads.value = _downloads.value - id
+        if (e == null) {
+            _events.tryEmit(CoreEvent.Downloaded(id))
+            refreshSaved()
+            saveLyricsFor(id)
+            return
+        }
+        refreshSaved()
+        when (e) {
+            is SavedStore.CancelledException -> {}
+            is SavedStore.NoSpaceException -> emitError(Err.STORAGE_FULL, "No hay espacio en Guardadas. Borra alguna canción o sube el límite.")
+            is YoutubeSource.YtException ->
+                if (e.code == "YT_NETWORK") emitError(Err.NO_NETWORK, e.message ?: "No hay conexión.")
+                else emitError(Err.DOWNLOAD_FAILED, e.message ?: "No pude leer YouTube para guardar.")
+            else -> {
+                Log.w(TAG, "Guardar falló: ${e.javaClass.simpleName}")
+                emitError(Err.DOWNLOAD_FAILED, "No pude guardar la canción.")
+            }
+        }
+    }
+
+    /** Junto con el audio se guarda la letra (si la hay): la del celular, la de internet ya leída o, si no, se busca. */
+    private fun saveLyricsFor(id: String) {
+        val t = items.firstOrNull { it.id == id }
+        val inFlight = cur()?.id == id && _lyrics.value.level == "loading"
+        lyricsExec.execute {
+            try {
+                var r = store.getPhone(id) ?: store.getWeb(id)
+                if (r == null) {
+                    if (inFlight) return@execute // esa búsqueda ya guarda la letra cuando termina (ver loadLyrics)
+                    val title = TitleClean.title(t?.title ?: "", t?.artist ?: "")
+                    val sv = savedStore.get(id)
+                    val q = LyricsSource.Query(
+                        if (title.isNotBlank()) title else (sv?.title ?: ""), t?.artist ?: (sv?.artist ?: ""), "",
+                        (sv?.durationSec ?: 0).toDouble(), id, clientId
+                    )
+                    r = LyricsSource.find(q) { }
+                }
+                if (r != null && store.putSaved(id, r)) refreshSaved()
+            } catch (e: InterruptedException) {
+                // cerrando
+            } catch (e: Throwable) {
+                Log.w(TAG, "Guardadas: no pude guardar la letra (${e.javaClass.simpleName})")
+            }
+        }
+    }
+
+    override fun cancelSave(id: String) = onMain {
+        val token = tokens.remove(id) ?: return@onMain
+        token.cancel()
+        _downloads.value = _downloads.value - id
+    }
+
+    override fun deleteSaved(id: String) = onMain {
+        if (!ID_RE.matches(id)) return@onMain badId()
+        tokens.remove(id)?.cancel()
+        _downloads.value = _downloads.value - id
+        ioExec.execute { savedStore.delete(id) }
+        refreshSaved() // corre después del borrado (mismo hilo de disco)
+    }
 
     override fun setStorageLimitMb(mb: Int) = onMain {
-        if (mb in intArrayOf(128, 256, 512, 1024)) {
+        if (mb in STORAGE_OPTIONS) {
             storageLimitMb = mb
+            app.getSharedPreferences("musictv_core", Context.MODE_PRIVATE).edit().putInt("storage_mb", mb).apply()
             refreshStorage()
         }
     }
+
+    // ===================== emparejado (paso 4: todavía no) =====================
 
     override fun startPairing() = onMain { notReady("Emparejar con el celular") }
     override fun stopPairing() {}
@@ -375,6 +498,9 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         lyricsGen++
         lyricsJob?.cancel(true)
         gen++
+        for (tk in tokens.values) tk.cancel() // al cerrar la app las descargas en curso se cortan y no queda nada a medias
+        tokens.clear()
+        _downloads.value = emptyMap()
         wantPlay = false
         resolving = false
         relating = false
@@ -405,11 +531,33 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         candIdx = 0
         reResolved = false
         startMs = from
+        playingLocal = false
         TvPlayer.peek()?.stopAndClear() // silencia la anterior de una vez
         loadLyrics(t)
         publishQueue()
+        // Si está guardada en la tele se toca desde el archivo, sin internet
+        if (savedStore.get(t.id) != null) {
+            loadLocal(t, from)
+            return
+        }
         publish()
+        if (t.source == "offline") {
+            failCurrent(Err.NOT_FOUND, "Esa canción ya no está guardada.", skip = true)
+            refreshSaved()
+            return
+        }
         resolve(t.id, g)
+    }
+
+    private fun loadLocal(t: Track, posMs: Long) {
+        val tv = ensurePlayer()
+        ensureService()
+        startMs = posMs
+        tv.loadFile(savedStore.audioFile(t.id), t.title, t.artist, posMs, wantPlay)
+        playingLocal = true
+        resolving = false
+        loaded = true
+        publish()
     }
 
     private fun resolve(id: String, g: Int) {
@@ -466,6 +614,21 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         val tv = TvPlayer.peek()
         val pos = tv?.positionMs() ?: 0L
         val g = gen
+        if (playingLocal) {
+            playingLocal = false
+            val t = cur()
+            if (t == null || t.source == "offline") {
+                failCurrent(Err.PLAYBACK_FAILED, "El archivo guardado no se pudo leer.", skip = true)
+            } else {
+                // Archivo dañado: se sigue por internet desde donde iba
+                loaded = false
+                resolving = true
+                startMs = pos
+                publish()
+                resolve(t.id, g)
+            }
+            return
+        }
         if (networkDown) {
             failCurrent(Err.NO_NETWORK, "No hay conexión a internet.", skip = false)
             return
@@ -494,6 +657,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private fun failCurrent(code: String, message: String, skip: Boolean) {
         resolving = false
         loaded = false
+        playingLocal = false
         TvPlayer.peek()?.stopAndClear()
         failStreak++
         emitError(code, message)
@@ -615,12 +779,16 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             try {
                 val phone = store.getPhone(t.id)
                 if (phone != null) return@Runnable postLyrics(g, t.id, phone)
+                val sv = store.getSaved(t.id)
+                if (sv != null) return@Runnable postLyrics(g, t.id, sv)
                 val cached = store.getWeb(t.id)
                 if (cached != null) return@Runnable postLyrics(g, t.id, cached)
                 val q = LyricsSource.Query(title, t.artist, "", t.durationSec.toDouble(), t.id, clientId)
                 val res = LyricsSource.find(q) { r -> postLyrics(g, t.id, r) }
                 if (res != null) {
                     store.cacheWeb(t.id, res)
+                    // Si la canción está guardada en la tele, la letra se guarda con ella
+                    if (store.getSaved(t.id) == null && savedStore.get(t.id) != null && store.putSaved(t.id, res)) refreshSaved()
                 } else {
                     main.post {
                         if (g == lyricsGen && _lyrics.value.level == "loading") _lyrics.value = LyricsState(t.id, "none")
@@ -658,7 +826,8 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
                 _lyrics.value = LyricsStore.toState(id, r)
             }
             _events.tryEmit(CoreEvent.LyricsReceived(id))
-            refreshStorage()
+            ioExec.execute { if (savedStore.get(id) != null) store.putSaved(id, r) }
+            refreshSaved()
         }
         return r.level
     }
@@ -758,15 +927,53 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         }
     }
 
+    /** Lo que ocupan Guardadas + letras del celular (lee el disco: fuera del hilo principal). */
+    private fun usedTotal(): Long = savedStore.usedBytes() + store.bytes()
+
+    /** Límite de Guardadas: el que eligió el usuario o, en automático, el 20 % del espacio (libre + ya usado), tope 512 MB. */
+    private fun limitBytes(): Long {
+        val mb = storageLimitMb
+        if (mb > 0) return mb * MB
+        val free = StatFs(app.filesDir.path).availableBytes
+        return minOf(512L * MB, (free + usedTotal()) / 5)
+    }
+
+    private fun computeStorage() =
+        StorageInfo(usedTotal(), limitBytes(), StatFs(app.filesDir.path).availableBytes)
+
     private fun refreshStorage() {
-        try {
-            val free = StatFs(app.filesDir.path).availableBytes
-            val limit = if (storageLimitMb > 0) storageLimitMb * 1_048_576L else minOf(512L * 1_048_576L, free / 5)
-            _storage.value = StorageInfo(store.bytes(), limit, free)
-        } catch (e: Exception) {
-            Log.w(TAG, "No pude leer el espacio libre", e)
+        ioExec.execute {
+            try {
+                val st = computeStorage()
+                main.post { _storage.value = st }
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude leer el espacio libre", e)
+            }
         }
     }
+
+    /** Vuelve a leer la lista de guardadas y el espacio (en el hilo de disco) y lo publica. */
+    private fun refreshSaved() {
+        ioExec.execute {
+            try {
+                val list = savedStore.list().map {
+                    SavedTrack(toTrack(it), it.totalBytes, it.hasLyrics || store.hasPhone(it.id), it.hasStems, it.savedAt)
+                }
+                val st = computeStorage()
+                main.post {
+                    _saved.value = list
+                    _storage.value = st
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude leer Guardadas", e)
+            }
+        }
+    }
+
+    private fun toTrack(it: SavedStore.Item) = Track(
+        source = "offline", id = it.id, title = it.title, artist = it.artist,
+        durationSec = it.durationSec, thumbnailUrl = it.thumbnailUrl.ifBlank { null }
+    )
 
     // ---------- utilidades ----------
 
@@ -803,6 +1010,9 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         const val MAX_FAIL_STREAK = 3
         const val TICK_MS = 500L
         const val IDLE_RELEASE_MS = 60_000L
+        const val MB = 1_048_576L
+        const val MIN_FREE_BYTES = 600L * MB      // la tele nunca debe quedar con menos libre que esto
+        val STORAGE_OPTIONS = intArrayOf(128, 256, 512, 1024)
         val ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
     }
 }
