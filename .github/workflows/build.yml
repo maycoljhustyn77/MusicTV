@@ -18,9 +18,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          cache: gradle # guarda las dependencias entre compilaciones (más rápido)
+          cache: gradle
 
-      - name: Instalar Gradle 8.14.3 (el mismo de LrcMusicMaster)
+      - name: Instalar Gradle 8.14.3
         run: |
           curl -fsSL -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
@@ -32,7 +32,7 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-36" "build-tools;36.0.0" || echo "::warning::sdkmanager no pudo instalar, Gradle lo intenta solo"
 
-      - name: Llave de DEBUG de Android (la pública de siempre; firma el APK release de pruebas)
+      - name: Llave de DEBUG de Android
         run: |
           mkdir -p "$HOME/.android"
           if [ ! -f "$HOME/.android/debug.keystore" ]; then
@@ -43,7 +43,7 @@ jobs:
       - name: Compilar APK debug y APK release (R8)
         run: gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Guardar el APK para descargar
+      - name: Guardar el APK debug para descargar
         uses: actions/upload-artifact@v7
         with:
           name: MusicTV-debug
@@ -51,10 +51,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Guardar el APK release (optimizado) para descargar
+      - name: Guardar el APK release para descargar
         uses: actions/upload-artifact@v7
         with:
           name: MusicTV-release
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 30
+          
