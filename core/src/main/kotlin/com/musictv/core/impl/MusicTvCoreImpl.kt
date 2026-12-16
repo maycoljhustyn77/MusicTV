@@ -9,6 +9,9 @@ import android.util.Log
 import com.musictv.core.PlaybackService
 import com.musictv.core.TvPlayer
 import com.musictv.core.api.*
+import com.musictv.core.lyrics.LyricsSource
+import com.musictv.core.lyrics.LyricsStore
+import com.musictv.core.lyrics.TitleClean
 import com.musictv.core.yt.YoutubeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -17,12 +20,15 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 /**
  * Núcleo REAL de MusicTV. Paso 1: reproducción (YouTube solo audio con NewPipeExtractor + ExoPlayer), cola, autoplay,
- * búsqueda y relacionados. Letras, guardadas y emparejado con el celular todavía NO están (pasos 2, 3 y 4):
- * esos comandos avisan con el error NOT_READY y no hacen nada más.
+ * búsqueda y relacionados. Paso 2: letras (8 fuentes de internet + la que manda el celular). Guardadas y emparejado
+ * con el celular todavía NO están (pasos 3 y 4): esos comandos avisan con el error NOT_READY y no hacen nada más.
  *
  * Hilos: todo el estado se toca SOLO en el hilo principal (los comandos de afuera se pasan al principal si hace falta).
  * Lo lento (leer YouTube) corre en `net` (2 hilos) y vuelve al principal; un contador `gen` descarta respuestas viejas.
@@ -32,6 +38,9 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-net").apply { isDaemon = true } }
+    private val lyricsExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-lyrics-job").apply { isDaemon = true } }
+    private val store = LyricsStore(File(app.filesDir, "lyrics"))
+    private val clientId: String
 
     // ---------- flujos que ve la interfaz ----------
     private val _state = MutableStateFlow(PlayerState())
@@ -73,6 +82,8 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var idlePosted = false
     private var releasing: TvPlayer? = null
     private var storageLimitMb = 0    // 0 = automático
+    private var lyricsGen = 0         // sube con cada búsqueda de letra nueva (o letra del celular): respuestas viejas se descartan
+    private var lyricsJob: Future<*>? = null
 
     private val playerListener = object : TvPlayer.Listener {
         override fun onChanged() {
@@ -105,6 +116,20 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     }
 
     init {
+        // Identificador estable de ESTA instalación (LiriQo lo pide) y User-Agent veraz con la versión real
+        val prefs = app.getSharedPreferences("musictv_core", Context.MODE_PRIVATE)
+        var cid = prefs.getString("client_id", null)
+        if (cid == null || cid.length < 16) {
+            cid = UUID.randomUUID().toString()
+            prefs.edit().putString("client_id", cid).apply()
+        }
+        clientId = cid
+        try {
+            val ver = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "0"
+            LyricsSource.userAgent = "MusicTV/$ver (Android TV)"
+        } catch (e: Exception) {
+            Log.w(TAG, "No pude leer la versión de la app", e)
+        }
         onMain { refreshStorage() }
     }
 
@@ -347,6 +372,8 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     }
 
     override fun shutdown() = onMain {
+        lyricsGen++
+        lyricsJob?.cancel(true)
         gen++
         wantPlay = false
         resolving = false
@@ -379,7 +406,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         reResolved = false
         startMs = from
         TvPlayer.peek()?.stopAndClear() // silencia la anterior de una vez
-        _lyrics.value = LyricsState(trackId = t.id, level = "none") // paso 2: aquí se buscarán las letras
+        loadLyrics(t)
         publishQueue()
         publish()
         resolve(t.id, g)
@@ -571,6 +598,71 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         }
     }
 
+    // ---------- letras ----------
+
+    /**
+     * Letra de la canción `t`: primero la que mandó el celular (disco), luego la última de internet (memoria) y si no,
+     * se busca en las fuentes. La búsqueda es progresiva: sale "loading", luego la primera con tiempos que llegue y,
+     * si más tarde llega una mejor (palabra por palabra), se reemplaza. Todo fuera del hilo principal.
+     */
+    private fun loadLyrics(t: Track) {
+        lyricsGen++
+        val g = lyricsGen
+        lyricsJob?.cancel(true)
+        _lyrics.value = LyricsState(trackId = t.id, level = "loading")
+        val title = TitleClean.title(t.title, t.artist)
+        lyricsJob = lyricsExec.submit(Runnable {
+            try {
+                val phone = store.getPhone(t.id)
+                if (phone != null) return@Runnable postLyrics(g, t.id, phone)
+                val cached = store.getWeb(t.id)
+                if (cached != null) return@Runnable postLyrics(g, t.id, cached)
+                val q = LyricsSource.Query(title, t.artist, "", t.durationSec.toDouble(), t.id, clientId)
+                val res = LyricsSource.find(q) { r -> postLyrics(g, t.id, r) }
+                if (res != null) {
+                    store.cacheWeb(t.id, res)
+                } else {
+                    main.post {
+                        if (g == lyricsGen && _lyrics.value.level == "loading") _lyrics.value = LyricsState(t.id, "none")
+                    }
+                }
+            } catch (e: InterruptedException) {
+                // cambió de canción: nada que hacer
+            } catch (e: Throwable) {
+                Log.w(TAG, "Letras: falló la búsqueda (${e.javaClass.simpleName})")
+                main.post {
+                    if (g == lyricsGen && _lyrics.value.level == "loading") _lyrics.value = LyricsState(t.id, "none")
+                }
+            }
+        })
+    }
+
+    private fun postLyrics(g: Int, id: String, r: LyricsSource.Result) {
+        val st = LyricsStore.toState(id, r)
+        main.post { if (g == lyricsGen) _lyrics.value = st }
+    }
+
+    /**
+     * Letra que manda el celular (lo llama el servidor de emparejado, paso 4; se puede llamar desde cualquier hilo).
+     * `format` = "json" | "lrc" (ver CONTRACT-TV 4.3). Devuelve el nivel ("word", "line", "plain") o null si no se pudo leer
+     * (el servidor responde LYRICS_BAD). Se guarda en disco y gana siempre sobre las de internet.
+     */
+    fun onPhoneLyrics(id: String, format: String, text: String): String? {
+        if (!ID_RE.matches(id)) return null
+        val r = LyricsSource.fromPhone(format, text) ?: return null
+        if (!store.putPhone(id, r)) return null
+        onMain {
+            if (cur()?.id == id) {
+                lyricsGen++ // descarta lo que traiga la búsqueda en curso
+                lyricsJob?.cancel(true)
+                _lyrics.value = LyricsStore.toState(id, r)
+            }
+            _events.tryEmit(CoreEvent.LyricsReceived(id))
+            refreshStorage()
+        }
+        return r.level
+    }
+
     // ---------- reproductor y servicio ----------
 
     private fun ensurePlayer(): TvPlayer {
@@ -670,7 +762,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         try {
             val free = StatFs(app.filesDir.path).availableBytes
             val limit = if (storageLimitMb > 0) storageLimitMb * 1_048_576L else minOf(512L * 1_048_576L, free / 5)
-            _storage.value = StorageInfo(0L, limit, free)
+            _storage.value = StorageInfo(store.bytes(), limit, free)
         } catch (e: Exception) {
             Log.w(TAG, "No pude leer el espacio libre", e)
         }

@@ -18,6 +18,3 @@
 # --- Nuestro código ---
 # La API pública que ve la interfaz no se usa por reflexión; R8 puede tocarla sin problema.
 # Los servicios y actividades los conserva solo el AndroidManifest.
--dontwarn java.beans.**
--dontwarn javax.script.**
--dontwarn jdk.dynalink.**

@@ -1,12 +1,13 @@
 # CONTRACT-TV.md — MusicTV (Android TV)
 
-**Versión 0.7 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
+**Versión 0.8 · 2026-12-15.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
 Cada cambio se anota al final en "Cambios".
 
-**Estado de cada cosa (v0.7):**
-- **REAL desde T1g (paso 1):** reproducción (YouTube solo audio, ExoPlayer + NewPipeExtractor), cola, autoplay, `search`, `related`, `releaseUi/resumeUi`, volumen, `storage` (solo el espacio libre/límite; `usedBytes` = 0 hasta el paso 3).
-- **TODAVÍA NO (el núcleo avisa con el error `NOT_READY` por `events` y no hace nada más):** `playSaved`, `save`, `startPairing` (pasos 3 y 4). `lyrics` siempre sale con `level = "none"` (paso 2). `setStem(VOICE|MUSIC)` avisa `NOT_FOUND` (paso 4). `cancelSave`, `deleteSaved`, `stopPairing`, `revokeDevice`, `revokeAll`, `unlockPairing` no hacen nada todavía.
-- Nada está compilado ni probado en una TV todavía: lo confirma el primer build de GitHub y la prueba de Maycol. `CoreProvider.USE_FAKE_CORE = true` devuelve otra vez el núcleo falso (solo para ver la pantalla).
+**Estado de cada cosa (v0.8):**
+- **REAL desde T1g (paso 1):** reproducción (YouTube solo audio, ExoPlayer + NewPipeExtractor), cola, autoplay, `search`, `related`, `releaseUi/resumeUi`, volumen.
+- **REAL desde T1h (paso 2):** `lyrics` (8 fuentes de internet + la letra que manda el celular guardada en disco; ver sección 5). `storage.usedBytes` ya cuenta las letras guardadas.
+- **TODAVÍA NO (el núcleo avisa con el error `NOT_READY` por `events` y no hace nada más):** `playSaved`, `save`, `startPairing` (pasos 3 y 4). `setStem(VOICE|MUSIC)` avisa `NOT_FOUND` (paso 4). `cancelSave`, `deleteSaved`, `stopPairing`, `revokeDevice`, `revokeAll`, `unlockPairing` no hacen nada todavía.
+- Nada está compilado con Android ni probado en una TV todavía: lo confirma el primer build de GitHub y la prueba de Maycol. (El núcleo SÍ se compiló y probó en un PC con piezas falsas de Android; ver cambios v0.7/v0.8.) `CoreProvider.USE_FAKE_CORE = true` devuelve otra vez el núcleo falso (solo para ver la pantalla).
 
 ## Datos reales de la tele de Maycol (foto de "Info del sistema")
 **Android 14** (no 11), **1 GB de RAM**, **4 núcleos**, **GPU Mali-450** (muy débil: poco relleno), **8 GB de almacenamiento en total**, modelo genérico "SMART_TV", firmware 2025-08-21. Todo lo que dice "Android 11" en versiones anteriores se lee como Android 14. Consecuencias:
@@ -150,13 +151,26 @@ Una subida a la vez. Se guarda al lado de la canción; cuenta dentro del límite
 También `{"t":"queue","index":1,"items":[{"id":"…","title":"…","artist":"…","durationSec":200}]}` cada vez que cambia la cola (máx. 100 elementos). Y: `welcome`, `pong`, `lyricsOk`, `stemReady`, `stemAck`, `stemOk`, `error`:
 `{"t":"error","code":"BAD_CODE","message":"…","n":3,"retryAfterSec":60}` (`n` y `retryAfterSec` solo si aplican).
 
-## 5. Letras en la tele
-Orden: la que mandó el celular → fuentes de internet (palabra → línea → sin tiempos) → "none".
-Fuentes (mismos nombres que el plugin del celular): `BetterLyrics`, `QQ Music`, `Unison`, `LrcLib`, `KuGou`, `YouTube`, y **nuevas (en trabajo):** `LiriQo`, `LyricsPlus`.
-- `LiriQo`: agregador (`api.liriqo-alfarrizi.my.id/v1`). Da palabra/sílaba/línea/sin tiempos. En la respuesta `source:"LiriQo"` y `provider` = el proveedor real (`apple_music_liriqo`, `netease`, `kuwo`, `migu`, `petitlyrics`, `qq_portato`, `kugou_legato`, `lrclib`, `unison_community`, `ytm_line`). Manda `User-Agent` y `X-Client-ID` (obligatorios desde el 7 de enero de 2027). **Condiciones (README):** uso lícito, no saltarse límites, mostrar la fuente/proveedor cuando aplique → la UI debe mostrar `source` y `provider` si existen. **Leí sus Términos de Servicio (actualizados el 5-dic-2026):** vale uso personal y comercial; permiten guardar resultados en caché; exigen `User-Agent` y `X-Client-ID` **juntos** desde el 7-ene-2027 (mandar solo uno es incumplimiento); respetar `429` y `Retry-After`; conservar nombres de proveedor y fuentes; prohíben revender o dar acceso público sin control a la API, falsear cabeceras, rotar IP o ID para evadir límites y el sondeo agresivo; sin garantía de disponibilidad; baneo permanente (sin apelación) solo por abuso grave. Tú decides si guardar o mostrar la letra es legal según las leyes y los términos de terceros (cláusula 9.4): zona gris. Implicación para mí: **una sola petición por canción, nada de reintentos en bucle, caché en disco.**
-- `LyricsPlus`: agregador (`/v2/lyrics/get`, varios espejos). No dice nada de condiciones de uso. **Va de último.**
-- Ambas son zona gris (reúnen letras de Apple, Musixmatch, Spotify sin permiso oficial) y **no están probadas en vivo**.
-- SimpMusic: **fuera por ahora** (no pude comprobar la dirección ni el formato de su API).
+## 5. Letras en la tele (REAL desde T1h)
+
+**Cómo la ve la interfaz:** al empezar cada canción `lyrics` pasa a `level="loading"` (con `trackId`). Después, **progresivo**: en cuanto llega una letra con tiempos se publica (`line`), y si más tarde llega una mejor (`word`) se REEMPLAZA (la UI solo observa el StateFlow; `trackId` te dice a qué canción pertenece). Si ninguna fuente tiene nada: `level="none"`. `plain` = solo texto sin tiempos (`lines` vacío, texto en `plain`). `source` = quién respondió (`"phone"` si la mandó el celular), `provider` = proveedor real cuando `source` es un agregador (LiriQo o LyricsPlus). **La UI debe mostrar `source` y `provider` cuando existan** (lo piden las condiciones de LiriQo; C ya lo hace).
+
+**Orden de prioridad** (siempre: palabra por palabra → línea → sin tiempos):
+1. La que mandó el celular (disco): gana siempre y no se busca nada en internet.
+2. La última de internet de esa canción (memoria, 6 canciones).
+3. Fase A, a la vez: `BetterLyrics`, `QQ Music`, `Unison`, `LiriQo`, `LrcLib`. Si alguna da palabra por palabra gana la de más prioridad (en ese orden) con un margen de 0,8 s; la línea se muestra apenas llega.
+4. Fase B (si no hubo palabra por palabra): `LyricsPlus`, y `KuGou` si ni siquiera hay línea.
+5. Fase C (si no hay NADA): subtítulos de `YouTube` (sin tiempos).
+Entre fuentes del mismo nivel: palabra = BetterLyrics > QQ > Unison > LiriQo > LyricsPlus; línea = LrcLib > Unison > BetterLyrics > QQ > LiriQo > KuGou > LyricsPlus; sin tiempos = LrcLib > Unison > BetterLyrics > QQ > LiriQo > LyricsPlus > YouTube. Tope de 8 s por fase; si cambias de canción la búsqueda se cancela.
+
+**Fuentes** (mismos nombres que el plugin del celular):
+- `BetterLyrics`, `QQ Music`, `KuGou` (vía `api.betterlyrics.org`), `Unison`, `LrcLib`, `YouTube` (subtítulos): igual que en el celular (hito 9).
+- `LiriQo` (nueva): agregador `api.liriqo-alfarrizi.my.id/v1/lyrics?v=<id>&duration=<s>` (o `title`+`artist` si no hay id). **UNA** petición por canción, con `User-Agent` veraz (`MusicTV/<versión> (Android TV)`) y `X-Client-ID` estable (UUID generado una vez por instalación; obligatorios desde el 7-ene-2027). Respuesta: `primary` + `tracks[]` con `provider`, `syncLevel` (`syllable|word|line|plain`), `timed[]` (`start`/`end` en ms, `words[]`). Se elige el candidato de mejor nivel (a igualdad, el `primary`). Con 429 se respeta `Retry-After` (no se vuelve a preguntar a ese servidor hasta que pase); con 503 se espera 30 s. Condiciones: uso lícito, no saltarse límites, mostrar fuente/proveedor (README + Términos leídos).
+- `LyricsPlus` (nueva): agregador `GET /v2/lyrics/get?title&artist&album&duration&source=apple,lyricsplus,musixmatch,spotify,musixmatch-word`; respuesta `type:"Word"` (cada línea con `syllabus`) o `"Line"`, tiempos en ms, `metadata.source` = proveedor. Hay 5 espejos; solo se prueba un segundo si el primero no responde o da 5xx (máx. 2). No dice nada de condiciones de uso → va de las últimas.
+- Ambas son zona gris (reúnen letras de Apple, Musixmatch, Spotify sin permiso oficial), **no están probadas en vivo** (solo contra respuestas de ejemplo con el formato de su documentación) y pueden fallar o cerrar cuando quieran.
+- **SimpMusic: fuera.** Sé que existe `GET /v1/{videoId}` (30 peticiones/min por IP), pero no pude verificar ni la dirección base ni los nombres de los campos de la respuesta. No lo invento: si Maycol consigue la dirección y un ejemplo de respuesta, se suma en un rato.
+
+**Letra que manda el celular** (mensaje `lyrics`, ver 4.3): `format:"json"` = `{level?, lines:[{t,text,words:[{t,d,text}],bgText?,bgWords?}], plain}` (el nivel se calcula de lo que trae; `source` queda `"phone"`); `format:"lrc"` = LRC normal **o LRC "enhanced" con palabras** (`[mm:ss.xx]<mm:ss.xx>hola <mm:ss.xx>mundo` → palabra por palabra; sin marcas de tiempo → solo texto). Límites: ≤ 5000 líneas y ≤ 120 000 palabras, archivo ≤ 1 MB; si no se puede leer → `LYRICS_BAD`. Se guarda en disco (una por `id`, máx. 300), cuenta dentro del límite de Guardadas, y reemplaza al instante la letra de esa canción si está sonando (evento `LyricsReceived(id)`). El servidor de emparejado (paso 4) la entrega con `MusicTvCoreImpl.onPhoneLyrics(id, format, text)` → nivel o `null`.
 
 ## 6. Presupuesto de memoria para la interfaz (C)
 Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90–120 MB (todo estimado, nada medido). Pedido a C: interfaz bajo ~35 MB.
@@ -178,6 +192,7 @@ Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90
 - Cuentan dentro del límite: audio, letra y partes separadas.
 
 ## Cambios
+- v0.8 (2026-12-15): **T1h — paso 2, letras.** `core/lyrics/` (`LyricsSource` con 8 fuentes y búsqueda progresiva, `LyricsStore`, limpieza de título), `lyrics` real en `MusicTvCoreImpl`, `onPhoneLyrics` para el paso 4, LRC enhanced. La API (`api/`) NO cambió: C no tiene que tocar nada (ya maneja `loading`/`none`/`plain` y muestra `source`/`provider`). Sección 5 reescrita. Núcleo + letras compilados con el compilador de Kotlin en un PC y probados con ~130 comprobaciones usando piezas falsas de Android y de internet (no con Android de verdad).
 - v0.7 (2026-12-15): **T1g — paso 1, reproducción real** (ExoPlayer + NewPipeExtractor v0.27.1, solo audio): `MusicTvCoreImpl`, `TvPlayer`, `PlaybackService` real (MediaSessionService), `CoreProvider` devuelve el núcleo real; código `NOT_READY`; sección 2.1. La API (`api/`) NO cambió salvo la constante `Err.NOT_READY`: C no tiene que tocar nada. Gradle: `android.useAndroidX=true`, media3 1.11.1, NewPipeExtractor, desugaring; reglas R8 nuevas. Sigue SIN COMPILAR.
 - v0.6 (2026-12-15): integrada la `ui/` de Claude C (C3: `MainActivity.kt` + `Vistas.kt`, vistas puras, sin dependencias nuevas; reemplaza la pantalla provisional de B). Tema del manifest: `Theme.Material.NoActionBar.Fullscreen`. Sin cambios en el protocolo ni en la API. Sigue SIN COMPILAR: lo confirma el primer build de GitHub.
 - v0.5 (2026-12-15): T1e — `com.google.zxing:core:3.5.3` en `ui` (QR); el workflow ahora genera DOS APK: `MusicTV-debug` y `MusicTV-release` (optimizado con R8, firmado con la llave de debug pública de Android; es el que hay que probar para medir velocidad y memoria reales); caché de Gradle. **Aviso para C:** el APK release usa R8: no usar reflexión para encontrar clases de la interfaz; si C agrega una librería, avisar para ver si necesita reglas en `app/proguard-rules.pro`.
