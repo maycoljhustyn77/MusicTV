@@ -15,3 +15,5 @@ Carátula: la baja la propia UI (una sola, ≤360×360 en 16 bits, sin librería
 Los avisos `NOT_READY` (guardar, emparejar) salen como "Esa función todavía no está lista.". SIN COMPILAR.
 
 C5: miniaturas en todas las listas (buscar, guardadas, cola, relacionadas); los errores salen con su código entre paréntesis, p. ej. "No se pudo abrir ese video. (YT_FAILED)", y el error de reproducción se ve en rojo en el reproductor.
+
+C6: la letra solo se muestra si su trackId es el de la canción que suena (con letras reales de B, T1h). Marca del medidor: UI-C6.

@@ -14,10 +14,11 @@
 -dontwarn edu.umd.cs.findbugs.annotations.**
 -dontwarn net.jcip.annotations.**
 -dontwarn javax.annotation.**
+# Piezas de Java de PC que Rhino (NewPipe) nombra pero Android no trae: solo avisos
+-dontwarn java.beans.**
+-dontwarn javax.script.**
+-dontwarn jdk.dynalink.**
 
 # --- Nuestro código ---
 # La API pública que ve la interfaz no se usa por reflexión; R8 puede tocarla sin problema.
 # Los servicios y actividades los conserva solo el AndroidManifest.
--dontwarn java.beans.**
--dontwarn javax.script.**
--dontwarn jdk.dynalink.**

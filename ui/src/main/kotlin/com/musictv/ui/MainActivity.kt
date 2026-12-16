@@ -42,7 +42,7 @@ class MainActivity : Activity() {
             val m = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             fun mb(k: String) = (m.getMemoryStat(k)?.toInt() ?: 0) / 1024
             val ms = if (cuadros > 0) nanos / cuadros / 1_000_000 else 0
-            medidor.text = "UI-C5 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
+            medidor.text = "UI-C6 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
                 if (meteoro.activo) "" else " · meteoro apagado"
             cuadros = 0; nanos = 0
             if (SystemClock.uptimeMillis() - ultimoLento > 10_000) lentos = 0 // 10 s sin cuadros lentos: se perdona
@@ -386,7 +386,9 @@ class MainActivity : Activity() {
                     tiempo.text = "${mmss(x)} / ${mmss(s.durationSec)} · Vol ${s.volume}"
                 }
                 alCambiar = {
-                    val s = core.state.value; val l = core.lyrics.value; val q = core.queue.value
+                    val s = core.state.value; val l0 = core.lyrics.value; val q = core.queue.value
+                    // letra de otra canción (justo al cambiar): se muestra "Buscando letra…" hasta que llegue la de esta
+                    val l = if (l0.trackId != null && l0.trackId != s.track?.id) LyricsState(level = "loading") else l0
                     titulo.text = s.track?.title ?: ""
                     artista.text = listOfNotNull(s.track?.artist, if (q.items.size > 1) "${q.index + 1}/${q.items.size}" else null, l.source.ifEmpty { null }, l.provider).joinToString(" · ")
                     val er = s.error
