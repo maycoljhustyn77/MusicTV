@@ -31,6 +31,11 @@ class MainActivity : Activity() {
     private var pantalla = P.INICIO
     private var alCambiar: () -> Unit = {}
     private var lentos = 0
+    private var reactivarMeteoro = 0L
+    private val relojLetra = RelojLetra()
+    private var seekObjetivo: Double? = null
+    private val limpiarSeek = Runnable { seekObjetivo = null }
+    private var atrasDialogo: AlertDialog? = null
     private var ultimoLento = 0L
     private var cuadros = 0
     private var nanos = 0L
@@ -42,9 +47,10 @@ class MainActivity : Activity() {
             val m = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             fun mb(k: String) = (m.getMemoryStat(k)?.toInt() ?: 0) / 1024
             val ms = if (cuadros > 0) nanos / cuadros / 1_000_000 else 0
-            medidor.text = "UI-C6 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
+            medidor.text = "UI-C8 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
                 if (meteoro.activo) "" else " · meteoro apagado"
             cuadros = 0; nanos = 0
+            if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }
             if (SystemClock.uptimeMillis() - ultimoLento > 10_000) lentos = 0 // 10 s sin cuadros lentos: se perdona
             alCambiar()
             reloj.postDelayed(this, 2000)
@@ -64,17 +70,17 @@ class MainActivity : Activity() {
         meteoro = Meteoro(this)
         caja = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(48), dp(27), dp(48), dp(27)); clipChildren = false }
         medidor = TextView(this).apply { textSize = 11f; setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
-        raiz.addView(meteoro, FrameLayout.LayoutParams(dp(110), dp(2)))
         raiz.addView(caja)
+        raiz.addView(meteoro, FrameLayout.LayoutParams(dp(180), dp(3)))
         raiz.addView(medidor, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
         setContentView(raiz)
         // Cuadros realmente dibujados; si el meteoro coincide con cuadros lentos, se apaga.
         window.addOnFrameMetricsAvailableListener({ _, f, _ ->
             val d = f.getMetric(FrameMetrics.TOTAL_DURATION)
             cuadros++; nanos += d
-            if (meteoro.alpha > 0 && d > 40_000_000) { ultimoLento = SystemClock.uptimeMillis(); if (++lentos >= 8) { meteoro.activo = false; meteoro.parar() } }
+            if (meteoro.alpha > 0 && d > 50_000_000) { ultimoLento = SystemClock.uptimeMillis(); if (++lentos >= 25) { meteoro.activo = false; meteoro.parar(); reactivarMeteoro = SystemClock.uptimeMillis() + 60_000 } }
         }, reloj)
-        scope.launch { core.state.collect { raiz.keepScreenOn = it.playing; alCambiar() } }
+        scope.launch { core.state.collect { relojLetra.actualizar(it); raiz.keepScreenOn = it.playing; alCambiar() } }
         scope.launch { core.lyrics.collect { alCambiar() } }
         scope.launch { core.pairing.collect { alCambiar() } }
         scope.launch { core.queue.collect { alCambiar() } }
@@ -179,19 +185,20 @@ class MainActivity : Activity() {
     private var relItems = listOf<Track>()
     private var ultimaLista: ListView? = null
 
-    private fun borde() = GradientDrawable().apply { setColor(Color.parseColor("#100C30")); cornerRadius = dp(14).toFloat(); setStroke(dp(2), Color.parseColor("#3A2F8F")) }
+    private fun borde() = GradientDrawable().apply { setColor(Color.argb(0xD9, 0x10, 0x0C, 0x30)); cornerRadius = dp(14).toFloat(); setStroke(dp(2), Color.parseColor("#3A2F8F")) }
     private fun estadosTab() = StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_focused), marco("#5B48B0", 3)); addState(intArrayOf(), ColorDrawable(0)) }
     private fun chip(s: String, en: ViewGroup, accion: () -> Unit) = boton(s, en, accion).apply {
         textSize = 13f; minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
         setPadding(dp(12), dp(6), dp(12), dp(6)); (layoutParams as ViewGroup.MarginLayoutParams).setMargins(dp(3), dp(4), dp(3), dp(4))
     }
-    private fun tarjeta(en: ViewGroup, t: String, sub: String, accion: () -> Unit) = LinearLayout(this).apply {
+    private fun tarjeta(en: ViewGroup, t: String, sub: String, icono: Int, col: Int, accion: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = estados(); isFocusable = true; isClickable = true
+        addView(Icono(context, icono, col), LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
         addView(TextView(context).apply { text = t; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER }, -2, -2)
         addView(TextView(context).apply { text = sub; textSize = 13f; setTextColor(Color.parseColor("#B9B0E8")); gravity = Gravity.CENTER }, -2, -2)
         setOnFocusChangeListener { v, f -> v.scaleX = if (f) 1.07f else 1f; v.scaleY = v.scaleX }
         setOnClickListener { accion() }
-        en.addView(this, LinearLayout.LayoutParams(dp(210), dp(120)).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) })
+        en.addView(this, LinearLayout.LayoutParams(dp(210), dp(150)).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) })
     }
 
     /** Una sola carátula en memoria (≤ 360×360, 16 bits ≈ 0,26 MB); sin librerías. */
@@ -247,15 +254,17 @@ class MainActivity : Activity() {
         when (p) {
             P.INICIO -> {
                 texto("MusicTV", 40f)
+                val ahora = texto("Música con letra karaoke", 15f).apply { setTextColor(Color.parseColor("#B9B0E8")); setPadding(0, 0, 0, dp(10)) }
                 val fila = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 caja.addView(fila, -2, -2)
-                tarjeta(fila, "Buscar", "Encuentra canciones") { ir(P.BUSCAR) }.requestFocus()
-                tarjeta(fila, "Guardadas", "Para oír sin internet") { ir(P.GUARDADAS) }
-                tarjeta(fila, "Conectar celular", "Letra y control remoto") { ir(P.CELULAR) }
+                tarjeta(fila, "Buscar", "Encuentra canciones", 0, ROSA) { ir(P.BUSCAR) }.requestFocus()
+                tarjeta(fila, "Guardadas", "Para oír sin internet", 1, AMARILLO) { ir(P.GUARDADAS) }
+                tarjeta(fila, "Conectar celular", "Letra y control remoto", 2, Color.parseColor("#2DE2E6")) { ir(P.CELULAR) }
                 val f2 = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 caja.addView(f2, -2, -2)
                 boton("Cola", f2) { ir(P.COLA) }
                 boton("Sonando ahora", f2) { if (core.state.value.track != null) { tabInicial = 1; ir(P.REPRODUCTOR) } else aviso("No suena nada") }
+                alCambiar = { val s = core.state.value; ahora.text = if (s.track != null) (if (s.playing) "▶ " else "❚❚ ") + s.track!!.title + " — " + s.track!!.artist else "Música con letra karaoke" }
             }
             P.BUSCAR -> {
                 val campo = EditText(this).apply {
@@ -323,10 +332,16 @@ class MainActivity : Activity() {
                 hor.addView(izq, LinearLayout.LayoutParams(dp(270), -1))
                 val der = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false }
                 hor.addView(der, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(36) })
-                Caratula(this).also { it.img = imgActual; carView = it; izq.addView(it, dp(270), dp(270)) }
+                Caratula(this).also { it.img = imgActual; carView = it; izq.addView(it, LinearLayout.LayoutParams(dp(240), dp(240)).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
                 val titulo = texto("", 20f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setPadding(0, dp(8), 0, 0) }
                 val artista = texto("", 15f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setTextColor(Color.parseColor("#B9B0E8")) }
-                val bar = BarraT(this); izq.addView(bar, LinearLayout.LayoutParams(-1, dp(16)).apply { topMargin = dp(8) })
+                val bar = BarraT(this); izq.addView(bar, LinearLayout.LayoutParams(-1, dp(24)).apply { topMargin = dp(6) })
+                bar.mover = { dx ->
+                    val s = core.state.value
+                    val nuevo = ((seekObjetivo ?: relojLetra.ahora()) + dx).coerceIn(0.0, maxOf(0.0, s.durationSec - 1))
+                    seekObjetivo = nuevo; relojLetra.saltar(nuevo); core.seek(nuevo)
+                    reloj.removeCallbacks(limpiarSeek); reloj.postDelayed(limpiarSeek, 1500)
+                }
                 val tiempo = texto("", 13f, izq).apply { gravity = Gravity.START }
                 val ctl = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 izq.addView(ctl, LinearLayout.LayoutParams(-1, -2))
@@ -338,18 +353,30 @@ class MainActivity : Activity() {
                 izq.addView(chips, LinearLayout.LayoutParams(-1, -2))
                 chip("Vol −", chips) { core.setVolume((core.state.value.volume - 10).coerceAtLeast(0)) }
                 chip("Vol +", chips) { core.setVolume((core.state.value.volume + 10).coerceAtMost(100)) }
-                val stem = chip("", chips) { core.setStem(when (core.state.value.stem) { StemMode.BOTH -> StemMode.VOICE; StemMode.VOICE -> StemMode.MUSIC; StemMode.MUSIC -> StemMode.BOTH }) }
+                val dl = chip("Descargar", chips) {
+                    val tr = core.state.value.track
+                    if (tr == null) { aviso("No suena nada") }
+                    else if (core.saved.value.any { it.track.id == tr.id }) { menu("Ya está guardada", "Borrar de Guardadas" to { core.deleteSaved(tr.id) }) }
+                    else if (core.downloads.value.containsKey(tr.id)) { menu("Se está bajando", "Cancelar descarga" to { core.cancelSave(tr.id) }) }
+                    else { core.save(tr); aviso("Descargando…") }
+                }
+                val chips2 = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                izq.addView(chips2, LinearLayout.LayoutParams(-1, -2))
+                val stem = chip("", chips2) { core.setStem(when (core.state.value.stem) { StemMode.BOTH -> StemMode.VOICE; StemMode.VOICE -> StemMode.MUSIC; StemMode.MUSIC -> StemMode.BOTH }) }
                 // derecha: tres pestañas
                 val filaT = LinearLayout(this).apply { clipChildren = false }
                 der.addView(filaT, LinearLayout.LayoutParams(-1, -2))
                 val panel = FrameLayout(this)
                 der.addView(panel, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
-                val pos = { val s = core.state.value; s.positionSec + if (s.playing) (System.currentTimeMillis() - s.updatedAtMs) / 1000.0 else 0.0 }
+                val pos = { relojLetra.ahora() }
                 val pSig = lista({ i, _ -> core.playQueueIndex(i) }, { i, t -> menu(t.title.removePrefix("▶ "),
                     "Quitar" to { core.removeFromQueue(i) }, "Subir" to { if (i > 0) core.moveInQueue(i, i - 1) },
                     "Bajar" to { if (i < core.queue.value.items.size - 1) core.moveInQueue(i, i + 1) }) }, panel)
                 val lvSig = ultimaLista!!
-                val letra = Letra(this, pos) { core.state.value.playing }
+                val letra = Letra(this, pos, { core.state.value.durationSec }) { core.state.value.playing }
+                val pr = getSharedPreferences("ui", MODE_PRIVATE)
+                letra.modoColor = pr.getInt("color", 0); letra.ajuste = pr.getFloat("sinc", 0f).toDouble()
+                letra.alGuardar = { c, a -> pr.edit().putInt("color", c).putFloat("sinc", a.toFloat()).apply() }
                 panel.addView(letra, FrameLayout.LayoutParams(-1, -1))
                 val pRel = lista({ _, t -> core.play(t) }, { _, t -> menu(t.title,
                     "Escuchar ahora" to { core.play(t) }, "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
@@ -373,7 +400,7 @@ class MainActivity : Activity() {
                     val t = TextView(this).apply {
                         text = nombres[i]; textSize = 14f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                         isFocusable = true; isClickable = true; background = estadosTab(); setPadding(0, dp(10), 0, dp(10))
-                        setOnFocusChangeListener { _, f -> if (f) pestana(i) }; setOnClickListener { pestana(i) }
+                        setOnClickListener { pestana(i) }   // se elige con OK, no al pasar el foco
                     }
                     val r = View(this).apply { setBackgroundColor(AMARILLO) }
                     col.addView(t, -1, -2); col.addView(r, LinearLayout.LayoutParams(-1, dp(3)).apply { setMargins(dp(20), dp(2), dp(20), 0) })
@@ -397,8 +424,11 @@ class MainActivity : Activity() {
                     if (play.tipo != (if (s.playing) 2 else 1)) { play.tipo = if (s.playing) 2 else 1; play.invalidate() }
                     stem.visibility = if (s.stemsAvailable) View.VISIBLE else View.GONE
                     stem.text = when (s.stem) { StemMode.BOTH -> "Completo"; StemMode.VOICE -> "Solo voz"; StemMode.MUSIC -> "Solo música" }
+                    val tr0 = s.track; val pc = if (tr0 != null) core.downloads.value[tr0.id] else null
+                    dl.text = when { tr0 == null -> "Descargar"; core.saved.value.any { it.track.id == tr0.id } -> "Guardada ✓"; pc != null -> "Bajando $pc%"; else -> "Descargar" }
                     cargarCaratula(s.track?.thumbnailUrl)
                     if (letra.datos != l) letra.datos = l
+                    letra.despertar()
                     pSig(q.items.mapIndexed { i, t -> if (i == q.index) t.copy(title = "▶ " + t.title) else t })
                     if (activa == 2) { relacionadas(s.track); pRel(relItems) }
                 }
@@ -446,11 +476,17 @@ class MainActivity : Activity() {
         return super.onKeyDown(k, e)
     }
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() { if (pantalla != P.INICIO) ir(P.INICIO) else super.onBackPressed() }
-
-    override fun onStart() {
-        super.onStart()
-        core.resumeUi(); if (pantalla == P.CELULAR) core.startPairing(); meteoro.empezar(); reloj.post(medir); reloj.post(barra)
+    override fun onBackPressed() {
+        if (pantalla != P.INICIO) { ir(P.INICIO); return }
+        if (atrasDialogo?.isShowing == true) { salir(); return }
+        atrasDialogo = AlertDialog.Builder(this).setTitle("¿Salir de MusicTV?").setMessage("Se va a detener la música. Pulsa Atrás otra vez para salir.")
+            .setPositiveButton("Salir") { _, _ -> salir() }.setNegativeButton("Quedarme", null)
+            .setOnKeyListener { _, k, e -> if (k == KeyEvent.KEYCODE_BACK && e.action == KeyEvent.ACTION_UP) { salir(); true } else false }.show()
+    }
+    /** Para la música, cierra la app y la mata, para que no quede nada en segundo plano. */
+    private fun salir() {
+        core.shutdown(); finishAndRemoveTask()
+        reloj.postDelayed({ Process.killProcess(Process.myPid()) }, 300)
     }
     override fun onStop() {
         reloj.removeCallbacks(medir); reloj.removeCallbacks(barra); meteoro.parar(); imgActual = null; urlCaratula = null; carView?.img = null
