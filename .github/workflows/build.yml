@@ -42,11 +42,13 @@ jobs:
 
       - name: Compilar APK debug y APK release (R8)
         run: |
-          # Hasta 3 intentos: a veces GitHub falla al bajar una librería (error 409) y al repetir funciona
+          # A veces GitHub/JitPack da error (409...) al bajar una librería: se reintenta hasta 3 veces
           for i in 1 2 3; do
-            gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace && exit 0
-            echo "Falló el intento $i; reintento en 20 s"
-            sleep 20
+            if gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace; then
+              exit 0
+            fi
+            echo "::warning::Intento $i de 3 falló"
+            [ "$i" -lt 3 ] && sleep 20
           done
           exit 1
 
