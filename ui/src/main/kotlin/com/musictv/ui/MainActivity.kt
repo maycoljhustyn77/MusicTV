@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             val m = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             fun mb(k: String) = (m.getMemoryStat(k)?.toInt() ?: 0) / 1024
             val ms = if (cuadros > 0) nanos / cuadros / 1_000_000 else 0
-            medidor.text = "UI-C13 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
+            medidor.text = "UI-C13b · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
                 (if (meteoro.activo) "" else " · meteoro apagado") + " · estado hace ${(SystemClock.uptimeMillis() - ultimoEstadoMs) / 1000}s · e$nE r$nR b$nB" + (errorUi?.let { " | ERR: $it" } ?: "")
             cuadros = 0; nanos = 0
             if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }

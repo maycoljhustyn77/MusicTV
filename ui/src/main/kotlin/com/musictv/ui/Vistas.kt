@@ -87,6 +87,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     private class Bloque(val idx: Int, val tam: Float, val activo: Boolean, val lado: Int, val bg: Boolean, val color: Int) {
         var filas: List<String> = emptyList()
         var ini = IntArray(0); var anchos = FloatArray(0); var anchoFila = FloatArray(0)
+        var textos: Array<String> = emptyArray()   // palabras tal como se dibujan (con su espacio)
         var nFilas = 1; var top = 0f
     }
     var datos = LyricsState()
@@ -230,7 +231,10 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         val w = ln.words
         if (activo && datos.level == "word" && !w.isNullOrEmpty()) {
             p.textSize = b.tam; val ok = width - 2 * margen
-            b.anchos = FloatArray(w.size) { p.measureText(w[it].text) }
+            // Si ninguna palabra de la línea trae espacio (pasa con algunos coros), se lo pongo para que no salgan pegadas.
+            val pegado = w.size > 1 && w.none { it.text.startsWith(" ") || it.text.endsWith(" ") }
+            b.textos = Array(w.size) { if (pegado && it < w.size - 1) w[it].text + " " else w[it].text }
+            b.anchos = FloatArray(w.size) { p.measureText(b.textos[it]) }
             val starts = ArrayList<Int>(); starts.add(0); var x = 0f
             for (k in w.indices) { if (x + b.anchos[k] > ok && x > 0) { starts.add(k); x = 0f }; x += b.anchos[k] }
             starts.add(w.size); b.ini = starts.toIntArray(); b.nFilas = b.ini.size - 1
@@ -276,13 +280,13 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
                     var px = xFila(b.lado, b.anchoFila[r]); val y = b.top + b.tam * (.95f + r * 1.2f)
                     for (k in b.ini[r] until b.ini[r + 1]) {
                         val a = b.anchos[k]
-                        p.color = base; c.drawText(w[k].text, px, y, p)
+                        p.color = base; c.drawText(b.textos[k], px, y, p)
                         val parte = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat()
                         if (parte > 0f) {
                             val col = colorPalabra(k, w.size, t, ag)
                             c.save(); c.clipRect(px - g * .3f, y - b.tam * 1.1f, px + a * parte, y + b.tam * .5f)
                             p.color = col; p.setShadowLayer(b.tam * .3f, 0f, 0f, (col and 0x00FFFFFF) or 0xA0000000.toInt())   // brillito al cantarse
-                            c.drawText(w[k].text, px, y, p); p.clearShadowLayer(); c.restore()
+                            c.drawText(b.textos[k], px, y, p); p.clearShadowLayer(); c.restore()
                         }
                         px += a
                     }
