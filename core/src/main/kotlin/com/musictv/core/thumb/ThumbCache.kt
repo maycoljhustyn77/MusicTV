@@ -22,7 +22,11 @@ import java.util.concurrent.Executors
 class ThumbCache(
     private val maxBytes: Int = 6 * 1024 * 1024,
     private val fetch: (String) -> ByteArray? = { download(it) },
-    private val decode: (ByteArray, Int) -> Bitmap? = { b, px -> decodeSampled(b, px) }
+    private val decode: (ByteArray, Int) -> Bitmap? = { b, px -> decodeSampled(b, px) },
+    /** Portada guardada en el disco (Guardadas): se mira ANTES que internet. null = no hay. */
+    private val local: (String) -> ByteArray? = { null },
+    /** Se llama (en el hilo de bajadas) con los bytes de cada imagen recién bajada de internet. Aquí se guardan las de Guardadas. */
+    private val onFetched: (String, ByteArray) -> Unit = { _, _ -> }
 ) {
     private val lru = object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {}
     private var bytes = 0
@@ -57,7 +61,13 @@ class ThumbCache(
     private fun load(key: String, url: String, px: Int, out: CompletableDeferred<Bitmap?>) {
         var bmp: Bitmap? = null
         try {
-            val data = fetch(url)
+            var data: ByteArray? = try { local(url) } catch (e: Throwable) { null }
+            if (data == null || data.isEmpty()) {
+                data = fetch(url)
+                if (data != null && data.isNotEmpty()) {
+                    try { onFetched(url, data) } catch (e: Throwable) { /* guardar la copia es un extra: nunca rompe la imagen */ }
+                }
+            }
             if (data != null && data.isNotEmpty()) bmp = decode(data, px)
         } catch (e: Throwable) {
             bmp = null
@@ -115,7 +125,9 @@ class ThumbCache(
                 host.endsWith(".googleusercontent.com") || host.endsWith(".ggpht.com")
         }
 
-        private fun download(url: String): ByteArray? {
+        /** Baja una imagen (solo hosts permitidos, máx. 400 KB). null si no se pudo. Hace red: fuera del hilo principal. */
+        fun download(url: String): ByteArray? {
+            if (!allowed(url)) return null
             val c = URL(url).openConnection() as HttpURLConnection
             try {
                 c.connectTimeout = 8000

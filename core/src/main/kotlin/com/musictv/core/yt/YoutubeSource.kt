@@ -30,7 +30,9 @@ object YoutubeSource {
         val title: String,
         val artist: String,
         val durationSec: Double,
-        val thumbnailUrl: String
+        val thumbnailUrl: String,
+        /** true si salió del filtro "Canciones" de YouTube Music. */
+        val isSong: Boolean = false
     )
 
     /** Un stream de audio que se puede probar en ExoPlayer. */
@@ -96,7 +98,8 @@ object YoutubeSource {
                         title = item.name ?: "",
                         artist = cleanArtist(item.uploaderName),
                         durationSec = dur.toDouble(),
-                        thumbnailUrl = if (squareCovers) squareCover(thumb, 360) else thumb
+                        thumbnailUrl = if (squareCovers) squareCover(thumb, 360) else thumb,
+                        isSong = squareCovers
                     )
                 )
                 if (out.size >= limit) break
@@ -127,11 +130,29 @@ object YoutubeSource {
     }
 
     /**
-     * Videos relacionados que YouTube sugiere para `id` (los `relatedItems` del stream, para el autoplay).
-     * Solo videos normales: sin directos, Shorts ni listas. Puede devolver una lista vacía.
+     * Canciones parecidas a `id`, para "Relacionadas" y para el autoplay: **solo canciones de YouTube Music**
+     * (`isSong = true`, portada cuadrada), sin la que suena, máximo `limit`.
+     * Se buscan con el filtro "Canciones" por el artista (o por "Artista" del título "Artista - Canción").
+     * SOLO si eso no da nada (sin internet de música, artista raro) se cae al comportamiento de antes: los videos
+     * que YouTube sugiere para ese video (`relatedItems`), sin directos ni Shorts. Puede devolver una lista vacía.
      */
     fun related(id: String, limit: Int): List<Track> {
         val info = fetch(id)
+        val title = info.name ?: ""
+        val key = RelatedPick.searchKey(title, info.uploaderName ?: "")
+        if (key.isNotBlank()) {
+            try {
+                val songs = RelatedPick.clean(id, title, searchSongs(key, limit + 12), limit)
+                if (songs.isNotEmpty()) return songs
+            } catch (e: Throwable) {
+                // sin red para la búsqueda: se prueba lo de antes con lo que ya se bajó
+            }
+        }
+        return relatedVideos(id, info, limit)
+    }
+
+    /** Lo de antes: los `relatedItems` del video normal (mezcla de todo tipo de videos). */
+    private fun relatedVideos(id: String, info: StreamInfo, limit: Int): List<Track> {
         val out = ArrayList<Track>()
         val seen = HashSet<String>()
         seen.add(id)

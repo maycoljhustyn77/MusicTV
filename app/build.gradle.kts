@@ -12,7 +12,7 @@ android {
         targetSdk = 34 // Android 14, el de la tele de Maycol
         // El número de ejecución de GitHub: cada compilación sube el número (así se puede instalar encima)
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "0.11-T1n"
+        versionName = "0.13-T1p"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21

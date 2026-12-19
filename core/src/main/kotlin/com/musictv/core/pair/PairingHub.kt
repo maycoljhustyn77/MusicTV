@@ -673,6 +673,11 @@ class PairingHub(
                     close()
                 }
                 "stemBegin", "stemChunk", "stemEnd" -> handleStem(t, j, n)
+                "stemAbort" -> {
+                    // el celular canceló la subida: se tira lo recibido y la tele queda libre para otra subida al instante
+                    stems?.abort(this)
+                    send(JSONObject().put("t", "stemAborted").also { if (n != null) it.put("n", n) }.toString())
+                }
                 "pair", "hello" -> bad(n, "ya estás conectado")
                 else -> bad(n, "tipo de mensaje desconocido")
             }

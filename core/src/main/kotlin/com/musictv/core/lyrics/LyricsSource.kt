@@ -869,7 +869,15 @@ object LyricsSource {
                 val s = decodeEntities(m.groupValues[5])
                 if (stack.isNotEmpty()) {
                     val top = stack[stack.size - 1]
-                    if (!top.skip) top.text.append(s)
+                    if (top.skip) {
+                        // traducción / romanización: nada
+                    } else if (top.timedChild && target(top.bg).isNotEmpty()) {
+                        // espacio entre dos palabras dentro de un contenedor (p. ej. el span de los coros):
+                        // va al final de la palabra anterior, no se junta todo al final del contenedor
+                        target(top.bg).last().text += s
+                    } else {
+                        top.text.append(s)
+                    }
                 } else {
                     val last = main.lastOrNull()
                     if (last != null) last.text += s else loose.append(s)
@@ -903,7 +911,7 @@ object LyricsSource {
                                 t, text,
                                 if (main.isEmpty()) null else main.toList(),
                                 bgText.ifEmpty { null },
-                                if (bg.isEmpty()) null else bg.toList(),
+                                if (bg.isEmpty()) null else fixWordSpacing(bgText, bg.toList()),
                                 pAgent
                             )
                         )
@@ -1188,13 +1196,13 @@ object LyricsSource {
                 val t = l.optDouble("t", Double.NaN)
                 val txt = tidy(str(l, "text"))
                 if (t.isNaN() || t < 0.0 || txt.isEmpty()) continue
-                val words = readWords(l.optJSONArray("words"))
+                val words = readWords(l.optJSONArray("words"))?.let { fixWordSpacing(txt, it) }
                 wordCount += words?.size ?: 0
                 if (wordCount > MAX_WORDS) return null
-                val bgWords = readWords(l.optJSONArray("bgWords"))
+                val bgText = str(l, "bgText").trim().ifBlank { null }
+                val bgWords = readWords(l.optJSONArray("bgWords"))?.let { if (bgText == null) it else fixWordSpacing(bgText, it) }
                 wordCount += bgWords?.size ?: 0
                 if (wordCount > MAX_WORDS) return null
-                val bgText = str(l, "bgText").trim().ifBlank { null }
                 val agent = cleanAgent(str(l, "agent").ifBlank { null })
                 val isBg = l.optBoolean("bg", false)
                 lines.add(Line(t, txt, words, bgText, bgWords, agent, isBg))

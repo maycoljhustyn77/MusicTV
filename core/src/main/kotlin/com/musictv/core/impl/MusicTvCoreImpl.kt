@@ -60,7 +60,11 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var playingStem = false          // lo que suena es un archivo de parte separada
     private var pairingUi = false          // la pantalla "Emparejar" está abierta
     private var pairTickPosted = false
-    private val thumbs = ThumbCache(if (lowRam) 4 * 1024 * 1024 else 6 * 1024 * 1024)
+    private val thumbs = ThumbCache(
+        if (lowRam) 4 * 1024 * 1024 else 6 * 1024 * 1024,
+        local = { url -> savedIdForCover(url)?.let { savedStore.getCoverBytes(it) } },
+        onFetched = { url, bytes -> storeCoverIfSaved(url, bytes) }
+    )
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-disk").apply { isDaemon = true } }
     private val dlExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-download").apply { isDaemon = true } } // una descarga a la vez
     private val tokens = ConcurrentHashMap<String, SavedStore.CancelToken>()
@@ -610,6 +614,15 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         }
     }
 
+    /** Id de la canción guardada que usa esa miniatura (para leerla del disco o guardársela). */
+    private fun savedIdForCover(url: String): String? = _saved.value.firstOrNull { it.track.thumbnailUrl == url }?.track?.id
+
+    /** Una miniatura recién bajada de una canción guardada que todavía no tiene la suya en disco: se guarda (cuenta en Guardadas). */
+    private fun storeCoverIfSaved(url: String, bytes: ByteArray) {
+        val id = savedIdForCover(url) ?: return
+        if (!savedStore.hasCover(id) && savedStore.putCover(id, bytes)) refreshSaved()
+    }
+
     override suspend fun cover(url: String, sizePx: Int): android.graphics.Bitmap? = thumbs.get(url, sizePx)
 
     override suspend fun related(track: Track): List<Track> = withContext(Dispatchers.IO) {
@@ -1028,13 +1041,18 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private val optLock = Any()
     private var optTrackId: String? = null
     private var optResults: Map<String, LyricsSource.Result> = emptyMap()
+    private var optTrack: Track? = null
 
     override suspend fun lyricsOptions(track: Track): List<LyricsOption> {
         if (!ID_RE.matches(track.id)) throw CoreException(Err.BAD_ID, "Id de canción inválido.")
         val q = LyricsSource.Query(
             TitleClean.title(track.title, track.artist), track.artist, "", track.durationSec.toDouble(), track.id, clientId
         )
-        val found = runInterruptible(Dispatchers.IO) { LyricsSource.options(q) }
+        var hasOverride = false
+        val found = runInterruptible(Dispatchers.IO) {
+            hasOverride = store.hasPhone(track.id)
+            LyricsSource.options(q)
+        }
         val map = LinkedHashMap<String, LyricsSource.Result>()
         for (r in found) {
             var key = LyricsSource.sourceKey(r.source)
@@ -1043,13 +1061,58 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         }
         synchronized(optLock) {
             optTrackId = track.id
+            optTrack = track
             optResults = map
         }
-        return map.map { (k, r) -> LyricsOption(k, r.source, r.provider, r.level) }
+        val list = map.map { (k, r) -> LyricsOption(k, r.source, r.provider, r.level) }
+        // "Automática" va PRIMERA, solo si hay algo que deshacer (una letra elegida a mano o mandada por el celular) o si hay otras
+        // opciones; si no hay nada de nada la lista sigue vacía.
+        return if (list.isNotEmpty() || hasOverride) listOf(LyricsOption(AUTO_ID, "Automática", null, "auto")) + list else list
+    }
+
+    /**
+     * "Automática": se busca la letra de internet de siempre (la de la memoria si la hay) y SOLO si aparece se borra la
+     * elegida a mano / la del celular de esa canción y se reemplaza la copia guardada. Si no aparece nada, todo queda como
+     * estaba y se avisa con NOT_FOUND (así nunca se pierde la letra de una canción guardada por probar "Automática" sin internet).
+     */
+    private fun reloadAutomatic(trackId: String) {
+        val t = cur()?.takeIf { it.id == trackId } ?: synchronized(optLock) { optTrack?.takeIf { it.id == trackId } }
+        if (t == null) return emitError(Err.NOT_FOUND, "Esa letra ya no está en la lista. Vuelve a pedir las opciones.")
+        lyricsExec.execute {
+            try {
+                var res = store.getWeb(t.id)
+                if (res == null) {
+                    val q = LyricsSource.Query(TitleClean.title(t.title, t.artist), t.artist, "", t.durationSec.toDouble(), t.id, clientId)
+                    res = LyricsSource.find(q) { }
+                    if (res != null) store.cacheWeb(t.id, res)
+                }
+                if (res == null) {
+                    main.post { emitError(Err.NOT_FOUND, "No encontré una letra automática para esta canción. Se queda la que tenías.") }
+                    return@execute
+                }
+                val found: LyricsSource.Result = res
+                store.deletePhone(t.id)
+                if (savedStore.get(t.id) != null) store.putSaved(t.id, found)
+                main.post {
+                    if (cur()?.id == t.id) {
+                        lyricsGen++ // descarta lo que traiga una búsqueda en curso
+                        lyricsJob?.cancel(true)
+                        _lyrics.value = LyricsStore.toState(t.id, found)
+                    }
+                    refreshSaved()
+                }
+            } catch (e: InterruptedException) {
+                // cerrando la app
+            } catch (e: Throwable) {
+                Log.w(TAG, "Letras: falló 'Automática' (${e.javaClass.simpleName})")
+                main.post { emitError(Err.NOT_FOUND, "No encontré una letra automática para esta canción. Se queda la que tenías.") }
+            }
+        }
     }
 
     override fun chooseLyrics(trackId: String, optionId: String) = onMain {
         if (!ID_RE.matches(trackId)) return@onMain badId()
+        if (optionId == AUTO_ID) return@onMain reloadAutomatic(trackId)
         val r = synchronized(optLock) { if (optTrackId == trackId) optResults[optionId] else null }
         if (r == null) {
             return@onMain emitError(Err.NOT_FOUND, "Esa letra ya no está en la lista. Vuelve a pedir las opciones.")
@@ -1234,7 +1297,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         artist = t.artist,
         durationSec = t.durationSec.toInt(),
         thumbnailUrl = t.thumbnailUrl.ifBlank { null },
-        isSong = song
+        isSong = song || t.isSong
     )
 
     private fun toCore(e: YoutubeSource.YtException): CoreException =
@@ -1243,6 +1306,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
 
     private companion object {
         const val TAG = "MusicTV"
+        const val AUTO_ID = "auto"
         const val MAX_QUEUE = 100
         const val MAX_FAIL_STREAK = 3
         const val TICK_MS = 500L

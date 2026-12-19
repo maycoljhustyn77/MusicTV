@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong
  *   `<id>.audio`        el audio (m4a/webm tal cual lo da YouTube)
  *   `<id>.json`         los datos (se escribe AL FINAL: la canción "existe" solo cuando la descarga terminó completa)
  *   `<id>.lyrics.json`  letra guardada junto a la canción (opcional)
+ *   `<id>.cover`        la miniatura tal cual se bajó (jpg/webp, ≤ 200 KB; opcional): así Guardadas tiene portadas sin internet
  *   `<id>.voice` / `<id>.music`  partes separadas que manda el celular (paso 4; opcionales)
  * Mientras baja hay `<id>.part` y `<id>.parts` (qué trozos llegaron). Si se cancela, todo eso se borra.
  * Todo hace disco y red: llamarlo fuera del hilo principal.
@@ -38,6 +39,8 @@ import java.util.concurrent.atomic.AtomicLong
 class SavedStore(
     private val dir: File,
     private val minFreeBytes: Long,
+    /** Baja la miniatura de una canción (bytes) o null. Se puede cambiar en pruebas. */
+    private val fetchCover: (String) -> ByteArray? = { com.musictv.core.thumb.ThumbCache.download(it) },
     private val canFit: (Long) -> Boolean
 ) {
 
@@ -53,7 +56,8 @@ class SavedStore(
         val totalBytes: Long,
         val savedAt: Long,
         val hasLyrics: Boolean,
-        val hasStems: Boolean
+        val hasStems: Boolean,
+        val hasCover: Boolean = false
     )
 
     open class DownloadException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -110,6 +114,8 @@ class SavedStore(
                 f.delete() // descarga a medias que nadie terminó
             } else if (STEM_RE.matches(n) && !File(dir, n.substringBefore('.') + ".json").isFile && now - f.lastModified() > STALE_STEM_MS) {
                 f.delete() // partes separadas de una canción que nunca se guardó y hace rato que no se usa
+            } else if ((n.endsWith(".cover") || n.endsWith(".cover.tmp")) && !File(dir, n.substringBefore('.') + ".json").isFile && now - f.lastModified() > 60_000L) {
+                f.delete() // miniatura de una canción que no llegó a guardarse
             } else if (n.endsWith(".audio") && !File(dir, n.removeSuffix(".audio") + ".json").isFile && now - f.lastModified() > 60_000L) {
                 f.delete() // audio sin datos: la app se cerró justo al terminar
             }
@@ -119,6 +125,7 @@ class SavedStore(
     fun audioFile(id: String) = File(dir, "$id.audio")
     private fun metaFile(id: String) = File(dir, "$id.json")
     private fun lyricsFile(id: String) = File(dir, "$id.lyrics.json")
+    private fun coverFile(id: String) = File(dir, "$id.cover")
     fun stemFile(id: String, part: String) = File(dir, "$id.$part") // part = "voice" | "music" (validado por quien llama)
     /** Archivo temporal de una parte separada que se está recibiendo. */
     fun stemPartFile(id: String, part: String) = File(dir, "$id.$part.part")
@@ -138,6 +145,7 @@ class SavedStore(
             val voice = stemFile(id, "voice")
             val music = stemFile(id, "music")
             val lyr = lyricsFile(id)
+            val cov = coverFile(id)
             Item(
                 id = id,
                 title = j.optString("title", ""),
@@ -145,11 +153,12 @@ class SavedStore(
                 durationSec = j.optInt("durationSec", 0),
                 thumbnailUrl = j.optString("thumbnailUrl", ""),
                 audioBytes = audio.length(),
-                totalBytes = audio.length() + meta.length() + (if (lyr.isFile) lyr.length() else 0L) +
+                totalBytes = audio.length() + meta.length() + (if (lyr.isFile) lyr.length() else 0L) + (if (cov.isFile) cov.length() else 0L) +
                     (if (voice.isFile) voice.length() else 0L) + (if (music.isFile) music.length() else 0L),
                 savedAt = j.optLong("savedAt", 0L),
                 hasLyrics = lyr.isFile,
-                hasStems = voice.isFile && music.isFile
+                hasStems = voice.isFile && music.isFile,
+                hasCover = cov.isFile
             )
         } catch (e: Exception) {
             null // json dañado: se ignora
@@ -170,7 +179,7 @@ class SavedStore(
 
     fun delete(id: String) {
         if (!isValidId(id)) return
-        for (f in listOf(audioFile(id), metaFile(id), lyricsFile(id), stemFile(id, "voice"), stemFile(id, "music"), stemPartFile(id, "voice"), stemPartFile(id, "music"), partFile(id), stateFile(id))) f.delete()
+        for (f in listOf(audioFile(id), metaFile(id), lyricsFile(id), coverFile(id), File(dir, "$id.cover.tmp"), stemFile(id, "voice"), stemFile(id, "music"), stemPartFile(id, "voice"), stemPartFile(id, "music"), partFile(id), stateFile(id))) f.delete()
     }
 
     /** Borra solo lo de una descarga a medias. */
@@ -194,6 +203,36 @@ class SavedStore(
             true
         } catch (e: IOException) {
             false
+        }
+    }
+
+    /** Guarda la miniatura de una canción YA guardada. false si no cabe, es demasiado grande/vacía o no hay canción. */
+    fun putCover(id: String, bytes: ByteArray): Boolean {
+        if (!isValidId(id) || !metaFile(id).isFile) return false
+        if (bytes.isEmpty() || bytes.size > MAX_COVER_BYTES || !roomFor(bytes.size.toLong())) return false
+        return try {
+            val tmp = File(dir, "$id.cover.tmp")
+            tmp.writeBytes(bytes)
+            val f = coverFile(id)
+            if (!tmp.renameTo(f)) {
+                f.delete()
+                if (!tmp.renameTo(f)) { tmp.delete(); return false }
+            }
+            true
+        } catch (e: IOException) {
+            false
+        }
+    }
+
+    fun hasCover(id: String): Boolean = isValidId(id) && coverFile(id).isFile
+
+    fun getCoverBytes(id: String): ByteArray? {
+        if (!isValidId(id)) return null
+        val f = coverFile(id)
+        return try {
+            if (f.isFile && f.length() in 1..MAX_COVER_BYTES.toLong()) f.readBytes() else null
+        } catch (e: IOException) {
+            null
         }
     }
 
@@ -275,6 +314,19 @@ class SavedStore(
             j.put("thumbnailUrl", track.thumbnailUrl ?: p.track.thumbnailUrl)
             j.put("savedAt", System.currentTimeMillis())
             metaFile(id).writeText(j.toString(), Charsets.UTF_8)
+            // la miniatura es un extra: si no se baja, la canción queda guardada igual (se intentará de nuevo al mostrarla con internet)
+            val thumb = track.thumbnailUrl ?: p.track.thumbnailUrl
+            if (thumb.isNotBlank()) {
+                try {
+                    token.check()
+                    val b = fetchCover(thumb)
+                    if (b != null) putCover(id, b)
+                } catch (e: CancelledException) {
+                    throw e
+                } catch (e: Exception) {
+                    // sin miniatura
+                }
+            }
             return get(id) ?: throw DownloadException("No pude guardar los datos del audio.")
         } catch (t: Throwable) {
             part.delete()
@@ -642,6 +694,7 @@ class SavedStore(
         private const val CHUNK = 1L * 1024 * 1024 // tamaño de cada trozo
         private const val PARALLEL = 3 // conexiones a la vez por descarga (la tele tiene 4 núcleos flojos)
         private const val CHUNK_TRIES = 3 // intentos por trozo antes de rendirse con ese formato
+        private const val MAX_COVER_BYTES = 200 * 1024
         private const val STALE_PART_MS = 24L * 60 * 60 * 1000
         private const val STALE_STEM_MS = 7L * 24 * 60 * 60 * 1000
         private val STEM_RE = Regex("^[A-Za-z0-9_-]{11}\\.(voice|music)$")

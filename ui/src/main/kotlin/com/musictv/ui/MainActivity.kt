@@ -57,6 +57,7 @@ class MainActivity : Activity() {
             if (ops.isEmpty()) { aviso("Ninguna fuente tiene letra para esta canción"); return@launch }
             val ahora = core.lyrics.value
             val nombres = ops.map { o ->
+                if (o.level == "auto") return@map "↺ Automática (la letra de internet de siempre)"
                 val nivel = when (o.level) { "word" -> "Palabra por palabra"; "line" -> "Por línea"; else -> "Sin tiempos" }
                 (if (o.source == ahora.source && o.provider == ahora.provider) "✓ " else "") + nivel + " · " + o.source + (o.provider?.let { " ($it)" } ?: "")
             }.toTypedArray()
@@ -73,18 +74,23 @@ class MainActivity : Activity() {
     private val reloj = Handler(Looper.getMainLooper())
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
+    private val diag = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val medir = object : Runnable {
         override fun run() {
-            val m = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
-            fun mb(k: String) = (m.getMemoryStat(k)?.toInt() ?: 0) / 1024
-            val ms = if (cuadros > 0) nanos / cuadros / 1_000_000 else 0
-            medidor.text = "UI-C13b · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
-                (if (meteoro.activo) "" else " · meteoro apagado") + " · estado hace ${(SystemClock.uptimeMillis() - ultimoEstadoMs) / 1000}s · e$nE r$nR b$nB" + (errorUi?.let { " | ERR: $it" } ?: "")
-            cuadros = 0; nanos = 0
+            val cuad = cuadros; val ns = nanos; cuadros = 0; nanos = 0
+            val ms = if (cuad > 0) ns / cuad / 1_000_000 else 0
+            val extra = (if (meteoro.activo) "" else " · meteoro apagado") + " · estado hace ${(SystemClock.uptimeMillis() - ultimoEstadoMs) / 1000}s · e$nE r$nR b$nB" + (errorUi?.let { " | ERR: $it" } ?: "")
+            // Debug.getMemoryInfo es pesado (decenas de ms): va en otro hilo para no dar tirones en la letra
+            diag.execute {
+                val mi = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
+                fun mb(k: String) = (mi.getMemoryStat(k)?.toInt() ?: 0) / 1024
+                val txt = "UI-C14 · Total ${mi.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuad / 5} c/s · $ms ms" + extra
+                runOnUiThread { medidor.text = txt }
+            }
             if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }
             if (SystemClock.uptimeMillis() - ultimoLento > 10_000) lentos = 0 // 10 s sin cuadros lentos: se perdona
             refrescar()
-            reloj.postDelayed(this, 2000)
+            reloj.postDelayed(this, 5000)
         }
     }
     private val barra = object : Runnable {
@@ -101,8 +107,8 @@ class MainActivity : Activity() {
         meteoro = Meteoro(this)
         caja = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(48), dp(27), dp(48), dp(27)); clipChildren = false }
         medidor = TextView(this).apply { textSize = 11f; maxLines = 3; maxWidth = dp(700); setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
-        raiz.addView(caja)
         raiz.addView(meteoro, FrameLayout.LayoutParams(dp(180), dp(3)))
+        raiz.addView(caja)
         raiz.addView(medidor, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
         setContentView(raiz)
         // Cuadros realmente dibujados; si el meteoro coincide con cuadros lentos, se apaga.
@@ -253,12 +259,7 @@ class MainActivity : Activity() {
         if (t == null || t.id == relId) return
         relId = t.id; relItems = emptyList()
         scope.launch {
-            try {
-                // Solo canciones de YouTube Music: se busca por el artista (el núcleo las trae primero) y se saca la que suena.
-                val q = if (t.artist.isNotBlank()) t.artist else t.title
-                val canciones = core.search(q).filter { it.isSong && it.id != t.id }
-                relItems = if (canciones.isNotEmpty()) canciones.take(20) else core.related(t)
-            } catch (e: CoreException) { aviso("No se pudieron cargar las relacionadas") }
+            try { relItems = core.related(t) } catch (e: CoreException) { aviso("No se pudieron cargar las relacionadas") }
             alCambiar()
         }
     }
@@ -404,17 +405,19 @@ class MainActivity : Activity() {
                     "Escuchar ahora" to { core.play(t) }, "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
                     "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") }) }, panel)
                 val lvRel = ultimaLista!!
-                letra.verHint = false; letraRef = letra
+                letraRef = letra
+                val filaChips = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                der.addView(filaChips, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
                 val sync = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 val lbl = TextView(this).apply { textSize = 13f; setTextColor(Color.parseColor("#D9D2FF")); setPadding(dp(10), 0, dp(10), 0) }
                 fun etiqueta() { lbl.text = "Sincronía %+.1f s".format(letra.ajuste) }
                 chip("Sinc −", sync) { letra.ajustar(-0.1); etiqueta() }
                 sync.addView(lbl, -2, -2)
                 chip("Sinc +", sync) { letra.ajustar(0.1); etiqueta() }
-                panel.addView(sync, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(6) })
+                filaChips.addView(sync, -2, -2)
                 val fuentesBox = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 chip("Fuentes", fuentesBox) { val tr = core.state.value.track; if (tr == null) aviso("No suena nada") else fuentes(tr) }
-                panel.addView(fuentesBox, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { bottomMargin = dp(6); rightMargin = dp(8) })
+                filaChips.addView(fuentesBox, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(18) })
                 val vistas = arrayOf<View>(lvSig, letra, lvRel)
                 val nombres = arrayOf("SIGUIENTES", "LETRA", "RELACIONADAS")
                 val tabs = arrayOfNulls<TextView>(3); val rayas = arrayOfNulls<View>(3)
@@ -422,7 +425,7 @@ class MainActivity : Activity() {
                 fun pestana(i: Int) {
                     activa = i
                     sync.visibility = if (i == 1 && letra.datos.level != "plain") View.VISIBLE else View.GONE
-                    fuentesBox.visibility = if (i == 1) View.VISIBLE else View.GONE
+                    filaChips.visibility = if (i == 1) View.VISIBLE else View.GONE
                     for (k in 0..2) {
                         vistas[k].visibility = if (k == i) View.VISIBLE else View.GONE
                         rayas[k]!!.visibility = if (k == i) View.VISIBLE else View.INVISIBLE
@@ -538,5 +541,5 @@ class MainActivity : Activity() {
         core.releaseUi()
         super.onStop()
     }
-    override fun onDestroy() { scope.cancel(); super.onDestroy() }
+    override fun onDestroy() { diag.shutdown(); scope.cancel(); super.onDestroy() }
 }

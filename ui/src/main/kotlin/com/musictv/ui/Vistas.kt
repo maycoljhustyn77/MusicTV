@@ -140,8 +140,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     override fun onFocusChanged(gained: Boolean, dir: Int, r: Rect?) { super.onFocusChanged(gained, dir, r); hint(); invalidate() }
     private fun hint() {
         hint = if (datos.level == "plain") { if (isFocused) "▲ ▼ mover la letra · Atrás: salir" else "" }
-        else if (isFocused) "OK: color (${nombres[modoColor]}) · ◀ ▶: sincronía %+.1f s".format(ajuste)
-        else if (ajuste != 0.0) "Sincronía %+.1f s".format(ajuste) else ""
+        else if (isFocused) "OK: cambiar el color (${nombres[modoColor]})" else ""
         invalidate()
     }
     override fun onKeyDown(k: Int, e: KeyEvent): Boolean {
@@ -154,7 +153,6 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
             return super.onKeyDown(k, e)
         }
         when (k) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> { ajustar(if (k == KeyEvent.KEYCODE_DPAD_LEFT) -.1 else .1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { modoColor = (modoColor + 1) % 5; alGuardar(modoColor, ajuste); return true }
         }
         return super.onKeyDown(k, e)
@@ -285,8 +283,9 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
                         if (parte > 0f) {
                             val col = colorPalabra(k, w.size, t, ag)
                             c.save(); c.clipRect(px - g * .3f, y - b.tam * 1.1f, px + a * parte, y + b.tam * .5f)
-                            p.color = col; p.setShadowLayer(b.tam * .3f, 0f, 0f, (col and 0x00FFFFFF) or 0xA0000000.toInt())   // brillito al cantarse
-                            c.drawText(b.textos[k], px, y, p); p.clearShadowLayer(); c.restore()
+                            p.color = col
+                            if (parte < 1f) p.setShadowLayer(b.tam * .3f, 0f, 0f, (col and 0x00FFFFFF) or 0xA0000000.toInt())   // brillito solo en la palabra que se canta (barato)
+                            c.drawText(b.textos[k], px, y, p); if (parte < 1f) p.clearShadowLayer(); c.restore()
                         }
                         px += a
                     }
