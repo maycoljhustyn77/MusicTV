@@ -108,6 +108,8 @@ class SavedStore(
             val n = f.name
             if ((n.endsWith(".part") || n.endsWith(".parts") || n.endsWith(".parts.tmp")) && now - f.lastModified() > STALE_PART_MS) {
                 f.delete() // descarga a medias que nadie terminó
+            } else if (STEM_RE.matches(n) && !File(dir, n.substringBefore('.') + ".json").isFile && now - f.lastModified() > STALE_STEM_MS) {
+                f.delete() // partes separadas de una canción que nunca se guardó y hace rato que no se usa
             } else if (n.endsWith(".audio") && !File(dir, n.removeSuffix(".audio") + ".json").isFile && now - f.lastModified() > 60_000L) {
                 f.delete() // audio sin datos: la app se cerró justo al terminar
             }
@@ -118,6 +120,8 @@ class SavedStore(
     private fun metaFile(id: String) = File(dir, "$id.json")
     private fun lyricsFile(id: String) = File(dir, "$id.lyrics.json")
     fun stemFile(id: String, part: String) = File(dir, "$id.$part") // part = "voice" | "music" (validado por quien llama)
+    /** Archivo temporal de una parte separada que se está recibiendo. */
+    fun stemPartFile(id: String, part: String) = File(dir, "$id.$part.part")
     private fun partFile(id: String) = File(dir, "$id.part")
     private fun stateFile(id: String) = File(dir, "$id.parts")
 
@@ -166,7 +170,7 @@ class SavedStore(
 
     fun delete(id: String) {
         if (!isValidId(id)) return
-        for (f in listOf(audioFile(id), metaFile(id), lyricsFile(id), stemFile(id, "voice"), stemFile(id, "music"), partFile(id), stateFile(id))) f.delete()
+        for (f in listOf(audioFile(id), metaFile(id), lyricsFile(id), stemFile(id, "voice"), stemFile(id, "music"), stemPartFile(id, "voice"), stemPartFile(id, "music"), partFile(id), stateFile(id))) f.delete()
     }
 
     /** Borra solo lo de una descarga a medias. */
@@ -201,6 +205,27 @@ class SavedStore(
         } catch (e: IOException) {
             null
         }
+    }
+
+    /** ¿Cabe `n` bytes más (límite de Guardadas y piso de espacio libre)? */
+    fun hasRoom(n: Long): Boolean = roomFor(n)
+
+    /**
+     * Las partes separadas de canciones que NO están guardadas (solo se oyeron por internet) ocupan lugar pero no salen
+     * en la lista: se conservan las de las `keep` canciones más recientes y el resto se borra.
+     */
+    fun trimOrphanStems(keep: Int) {
+        val files = dir.listFiles() ?: return
+        val byId = HashMap<String, MutableList<File>>()
+        for (f in files) {
+            if (!STEM_RE.matches(f.name)) continue
+            val id = f.name.substringBefore('.')
+            if (File(dir, "$id.json").isFile) continue
+            byId.getOrPut(id) { ArrayList() }.add(f)
+        }
+        if (byId.size <= keep) return
+        val ordered = byId.entries.sortedByDescending { e -> e.value.maxOf { it.lastModified() } }
+        for (e in ordered.drop(keep)) for (f in e.value) f.delete()
     }
 
     private fun roomFor(n: Long): Boolean = n <= dir.usableSpace - minFreeBytes && canFit(n)
@@ -618,6 +643,8 @@ class SavedStore(
         private const val PARALLEL = 3 // conexiones a la vez por descarga (la tele tiene 4 núcleos flojos)
         private const val CHUNK_TRIES = 3 // intentos por trozo antes de rendirse con ese formato
         private const val STALE_PART_MS = 24L * 60 * 60 * 1000
+        private const val STALE_STEM_MS = 7L * 24 * 60 * 60 * 1000
+        private val STEM_RE = Regex("^[A-Za-z0-9_-]{11}\\.(voice|music)$")
         private val ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
 
         /** Solo ids de YouTube de 11 caracteres: así nadie puede colar rutas raras en el nombre del archivo. */

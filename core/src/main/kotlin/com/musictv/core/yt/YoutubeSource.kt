@@ -64,29 +64,39 @@ object YoutubeSource {
         return id?.takeIf { it != "videoseries" }
     }
 
-    fun search(query: String, limit: Int): List<Track> {
+    /** Videos normales de YouTube. */
+    fun search(query: String, limit: Int): List<Track> =
+        searchFiltered(query, YoutubeSearchQueryHandlerFactory.VIDEOS, limit, false)
+
+    /**
+     * Canciones de **YouTube Music** (el filtro "Canciones": portada cuadrada, artista limpio), como en Metrolist.
+     * Sus ids son ids de video normales (se reproducen igual).
+     */
+    fun searchSongs(query: String, limit: Int): List<Track> =
+        searchFiltered(query, YoutubeSearchQueryHandlerFactory.MUSIC_SONGS, limit, true)
+
+    private fun searchFiltered(query: String, filter: String, limit: Int, squareCovers: Boolean): List<Track> {
         try {
             ensureInit()
-            val extractor = ServiceList.YouTube.getSearchExtractor(
-                query,
-                listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
-                ""
-            )
+            val extractor = ServiceList.YouTube.getSearchExtractor(query, listOf(filter), "")
             extractor.fetchPage()
             val out = ArrayList<Track>()
+            val seen = HashSet<String>()
             for (item in extractor.initialPage.items) {
                 if (item !is StreamInfoItem) continue
                 if (item.isShortFormContent) continue
                 val dur = item.duration
                 if (dur <= 0) continue // directos: todavía no
                 val id = videoIdFrom(item.url) ?: continue
+                if (!seen.add(id)) continue
+                val thumb = pickThumbnail(item.thumbnails, 360)
                 out.add(
                     Track(
                         id = id,
                         title = item.name ?: "",
                         artist = cleanArtist(item.uploaderName),
                         durationSec = dur.toDouble(),
-                        thumbnailUrl = pickThumbnail(item.thumbnails, 360)
+                        thumbnailUrl = if (squareCovers) squareCover(thumb, 360) else thumb
                     )
                 )
                 if (out.size >= limit) break
@@ -95,6 +105,18 @@ object YoutubeSource {
         } catch (e: Throwable) {
             throw wrap(e)
         }
+    }
+
+    /**
+     * Las portadas de YouTube Music vienen de googleusercontent con el tamaño en la propia dirección
+     * (`...=w120-h120-l90-rj`): se pide uno más grande para que se vea nítida en la tele. Otras direcciones no se tocan.
+     */
+    internal fun squareCover(url: String, px: Int): String {
+        if (url.isEmpty()) return url
+        val host = url.substringAfter("://", "").substringBefore('/')
+        if (!(host.endsWith("googleusercontent.com") || host.endsWith("ggpht.com"))) return url
+        val re = Regex("=w\\d+-h\\d+[^/?]*$")
+        return if (re.containsMatchIn(url)) url.replace(re, "=w$px-h$px-l90-rj") else url
     }
 
     /** Lee un link de YouTube y devuelve los datos del video (sin reproducirlo). */
@@ -166,6 +188,20 @@ object YoutubeSource {
     }
 
     // ---------- Internos ----------
+
+    /**
+     * Calentar motores: la primera lectura de YouTube tras abrir la app es la más lenta (arranca NewPipe, abre las
+     * conexiones y baja/lee el reproductor de YouTube para descifrar los links); en una tele floja puede agotar el tiempo.
+     * Se hace una lectura de prueba en segundo plano para que la primera canción de verdad ya salga con todo listo.
+     * Cualquier fallo se ignora (es solo un adelanto).
+     */
+    fun warmUp() {
+        try {
+            fetch("dQw4w9WgXcQ")
+        } catch (e: Throwable) {
+            // da igual: solo era para dejar todo caliente
+        }
+    }
 
     private fun ensureInit() {
         synchronized(this) {

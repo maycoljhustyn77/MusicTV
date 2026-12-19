@@ -87,6 +87,33 @@ interface MusicTvCore {
     /** Videos que YouTube sugiere a partir de esta canción (para el autoplay o la lista "Siguientes"). */
     suspend fun related(track: Track): List<Track>
 
+    /**
+     * Las letras que hay para esta canción, una por fuente que tenga (BetterLyrics, QQ Music, Unison, LiriQo, LrcLib,
+     * KuGou, LyricsPlus y subtítulos de YouTube), consultadas a la vez. Solo vienen las que SÍ tienen letra, ordenadas:
+     * primero palabra por palabra, luego por línea y al final sin tiempos (y dentro de cada nivel, por la prioridad
+     * normal). Puede tardar hasta ~8 s (tope de espera por fuente) y devuelve lista vacía si no hay nada o no hay internet.
+     * Es `suspend` y se puede cancelar. Lanza `CoreException(BAD_ID)` si el id no es válido. Los resultados quedan en
+     * memoria (solo los de la ÚLTIMA canción consultada) para que `chooseLyrics` no tenga que volver a pedirlos.
+     */
+    suspend fun lyricsOptions(track: Track): List<LyricsOption>
+
+    /**
+     * Pone la letra de esa opción (`LyricsOption.id` de la última lista pedida para `trackId`) en `lyrics`, y la deja
+     * guardada como si la hubiera mandado el celular: **gana sobre la automática** también en las próximas veces que
+     * suene la canción (y sobre la de internet en memoria). Si esa canción es la que suena, `lyrics` cambia al instante.
+     * Errores por `events`: `BAD_ID`, `NOT_FOUND` (la opción ya no está: se pidió la lista de otra canción o el núcleo se
+     * reinició; vuelve a pedir `lyricsOptions`), `LYRICS_BAD` (no se pudo guardar). No emite `LyricsReceived`.
+     */
+    fun chooseLyrics(trackId: String, optionId: String)
+
+    /**
+     * Portada o miniatura (`Track.thumbnailUrl`) ya bajada y reducida a ~`sizePx` píxeles de lado (32..512), en RGB_565.
+     * Sale de UNA caché de ~6 MB para toda la app; si no está, la baja. `null` si no hay imagen o falla (nunca lanza):
+     * la interfaz dibuja entonces un cuadro vacío. Solo acepta direcciones https de YouTube/Google. Es `suspend`: llámala
+     * desde una corrutina y NO guardes los bitmaps por tu cuenta (la caché ya lo hace).
+     */
+    suspend fun cover(url: String, sizePx: Int): android.graphics.Bitmap?
+
     // ----- ciclo de vida -----
     fun releaseUi()
     fun resumeUi()

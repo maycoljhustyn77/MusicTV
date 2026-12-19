@@ -5,14 +5,19 @@ package com.musictv.core.api
  * Sin dependencias de Android aquí, a propósito: C puede compilar su pantalla contra datos falsos.
  */
 
-/** Una canción. `source` hoy solo es "youtube" u "offline" (guardada en la tele). */
+/**
+ * Una canción. `source` hoy solo es "youtube" u "offline" (guardada en la tele).
+ * `isSong` = true si vino de la búsqueda de **YouTube Music** (canción con portada cuadrada, artista limpio);
+ * false = video normal de YouTube. Para dibujar la portada: `core.cover(thumbnailUrl, px)`.
+ */
 data class Track(
     val source: String,
     val id: String,
     val title: String,
     val artist: String,
     val durationSec: Int,
-    val thumbnailUrl: String? = null
+    val thumbnailUrl: String? = null,
+    val isSong: Boolean = false
 )
 
 /** Qué parte suena. "both" = canción completa. voice/music solo existen si el celular mandó la separación. */
@@ -69,6 +74,14 @@ data class LyricsState(
     val lines: List<LyricsLine> = emptyList(),
     val plain: String = ""
 )
+
+/**
+ * Una letra disponible para la canción, de UNA fuente (ver `MusicTvCore.lyricsOptions`).
+ * `id` es opaco: solo sirve para pasárselo a `chooseLyrics`. `source` = "BetterLyrics", "LrcLib", "LiriQo"...;
+ * `provider` = proveedor real cuando la fuente es un agregador (LiriQo, LyricsPlus), o null;
+ * `level` = "word" (palabra por palabra) | "line" | "plain" (sin tiempos).
+ */
+data class LyricsOption(val id: String, val source: String, val provider: String?, val level: String)
 
 data class PairedDevice(val id: String, val name: String, val lastSeenMs: Long, val connected: Boolean)
 

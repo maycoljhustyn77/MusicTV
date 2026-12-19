@@ -1,13 +1,17 @@
 # CONTRACT-TV.md — MusicTV (Android TV)
 
-**Versión 0.9 · 2026-12-16.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
+**Versión 0.14 · 2026-12-19.** Lo escribe y lo cambia SOLO Claude B (núcleo). Claude C (interfaz de la tele) y Claude A (pantallas del celular) lo leen y piden cambios a través de Maycol.
 Cada cambio se anota al final en "Cambios".
 
-**Estado de cada cosa (v0.9):**
+**Estado de cada cosa (v0.14):**
+- **NUEVO en T1n — elegir la letra a mano (cambio de API, ver 5.1):** `data class LyricsOption(id, source, provider?, level)`, `suspend fun lyricsOptions(track): List<LyricsOption>` y `fun chooseLyrics(trackId, optionId)`. **Claude C: ahí va el botón "Elegir letra".**
 - **REAL desde T1g (paso 1):** reproducción (YouTube solo audio, ExoPlayer + NewPipeExtractor), cola, autoplay, `search`, `related`, `releaseUi/resumeUi`, volumen.
 - **REAL desde T1h (paso 2):** `lyrics` (8 fuentes de internet + la letra que manda el celular guardada en disco; ver sección 5). `storage.usedBytes` ya cuenta las letras guardadas.
 - **REAL desde T1i (paso 3):** Guardadas: `save`, `cancelSave`, `deleteSaved`, `playSaved`, `saved`, `downloads`, `storage`, `setStorageLimitMb` (se recuerda). Ver sección 2.2. **Cambio de API (chica): `LyricsLine` ahora trae `agent` y `bg`** (ver sección 5; C: hay que leerlos si quieren colores/lados por cantante o letra de fondo más chica).
-- **TODAVÍA NO (el núcleo avisa con el error `NOT_READY` por `events` y no hace nada más):** `startPairing` (paso 4). `setStem(VOICE|MUSIC)` avisa `NOT_FOUND` (paso 4). `stopPairing`, `revokeDevice`, `revokeAll`, `unlockPairing` no hacen nada todavía.
+- **NUEVO en T1j — búsqueda estilo Metrolist + portadas (cambio de API, ver 2.3):** `search` devuelve primero las **canciones de YouTube Music** (`Track.isSong = true`, con portada cuadrada) y después los videos normales; y existe `suspend fun cover(url, sizePx): Bitmap?` con una caché única de portadas. **Claude C: hay que dibujar la portada** (hoy la UI no usa imágenes) y, si quiere, separar "Canciones" / "Videos" con `isSong`.
+- **REAL desde T1k (paso 4):** emparejar y controlar desde el celular (servidor TCP, NSD, código/QR, token, bloqueo, cola, letras del celular). Ver sección 4 y las "Precisiones de la implementación" 4.6. La API de `api/` NO cambió (solo `Err.TOO_MANY_CLIENTS`).
+- **REAL desde T1l (paso 5):** partes separadas. La tele NO separa nada: recibe `voice` y `music` ya hechos por el celular y los toca. `setStem(BOTH|VOICE|MUSIC)`, `state.stem`, `state.stemsAvailable`, `SavedTrack.hasStems`, `CoreEvent.StemsReceived`. Ver 4.4 y 4.7. API de `api/` sin cambios.
+- **Ya no queda nada en `NOT_READY`** (el código sigue existiendo por compatibilidad).
 - Nada está compilado con Android ni probado en una TV todavía: lo confirma el primer build de GitHub y la prueba de Maycol. (El núcleo SÍ se compiló y probó en un PC con piezas falsas de Android; ver cambios v0.7/v0.8.) `CoreProvider.USE_FAKE_CORE = true` devuelve otra vez el núcleo falso (solo para ver la pantalla).
 
 ## Datos reales de la tele de Maycol (foto de "Info del sistema")
@@ -63,6 +67,13 @@ Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
 - **Memoria:** buffers de 15–30 s (tope 3 MB), sin video, sin carátula. Con la pantalla oculta (`releaseUi`) y en pausa, a los 60 s se suelta el reproductor y se cierra el servicio; `resume()` o `resumeUi()`+`resume()` lo vuelven a crear y siguen desde la posición guardada (hay una pausa corta mientras se relee YouTube). Mientras suena con la pantalla oculta, la música sigue (servicio en primer plano).
 - **Hilos:** los comandos se pueden llamar desde cualquier hilo (el núcleo los pasa al principal). `search`/`related` son `suspend`.
 
+### 2.3 Búsqueda y portadas (T1j)
+
+- **`search(query)`** hace dos búsquedas a la vez en YouTube: el filtro **"Canciones" de YouTube Music** (hasta 12; `isSong = true`; portada cuadrada y artista limpio) y los **videos** normales (hasta 15; `isSong = false`). La lista sale **canciones primero, luego videos**, sin repetir ids (si un video es la misma canción, queda la de música). Si una de las dos falla se muestra la otra; si fallan las dos (o una falla y la otra no trae nada) lanza `CoreException` (`NO_NETWORK`/`YT_FAILED`). Todas se reproducen igual (mismo id de video).
+- **`Track.thumbnailUrl`** ya viene con la dirección de la portada (las de música se piden en 360×360). **`cover(url, sizePx)`** (suspend) devuelve el `Bitmap` ya reducido (RGB_565) o `null` (nunca lanza). **UNA** caché para toda la app: tope 6 MB (4 MB si `lowRam`), 2 bajadas a la vez, sin repetir la misma, máx. 400 KB por imagen, solo https de `ytimg.com`/`googleusercontent.com`/`ggpht.com`, un fallo no se reintenta por 60 s. `releaseUi()` la vacía. **La UI no debe guardar bitmaps por su cuenta ni usar Glide/Coil**; pedir `sizePx` ≈ el tamaño real en pantalla (100–200 para filas de lista).
+- Las portadas de **Guardadas sin internet** todavía NO se guardan en disco (sin internet salen vacías): pendiente.
+- Las de **video normal** son 16:9: la UI las recorta al cuadrado (`centerCrop`).
+
 ### 2.2 Cómo se comporta Guardadas (REAL desde T1i, paso 3)
 
 - **`save(track)`**: baja el audio de YouTube a la tele (en trozos de 1 MB, 3 conexiones a la vez, **una canción por vez**; las demás quedan en fila). Mientras tanto `downloads[id]` va de 0 a 100 (la UI muestra "bajando N (pct%)"). Al terminar: evento `Downloaded(id)`, la canción aparece en `saved` y se guarda también su letra si hay (la del celular, la de internet ya leída o, si no, se busca). Si ya está guardada o ya se está bajando, no hace nada. Errores por `events`: `BAD_ID`, `STORAGE_FULL` (se pasó el límite o quedarían menos de 600 MB libres), `NO_NETWORK`, `DOWNLOAD_FAILED`. Si falla o se cancela **no queda nada a medias**.
@@ -87,6 +98,7 @@ Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
 | `BAD_TOKEN` | Token desconocido o revocado: hay que emparejar de nuevo |
 | `TOO_MANY_DEVICES` | Ya hay 5 celulares emparejados |
 | `NOT_LOCAL` | La conexión no viene de una red privada |
+| `TOO_MANY_CLIENTS` | Ya hay 2 celulares conectados a la vez (nuevo en v0.11) |
 | `UNSUPPORTED_VERSION` | Versión del protocolo no soportada |
 | `NO_NETWORK` | La tele no tiene red local |
 | `PORT_BUSY` | No se pudo abrir ningún puerto |
@@ -99,7 +111,7 @@ Comandos (nunca lanzan; los fallos salen por `events`/`state.error`):
 | `YT_FAILED` | No se pudo resolver el video |
 | `PLAYBACK_FAILED` | El reproductor falló |
 | `LYRICS_BAD` | La letra enviada no se pudo leer |
-| `NOT_READY` | Esa función todavía no está hecha en esta versión del núcleo (hoy solo `startPairing`; desaparece al terminar el paso 4) |
+| `NOT_READY` | Esa función no está disponible en esta versión (ya no lo usa ningún comando; se conserva por compatibilidad) |
 | `STORAGE_FULL` | Guardadas llegó al límite o queda muy poco disco |
 | `DOWNLOAD_FAILED` | Falló la descarga |
 | `STEM_BAD` | El archivo recibido no coincide en tamaño o hash |
@@ -164,6 +176,27 @@ Una subida a la vez. Se guarda al lado de la canción; cuenta dentro del límite
 También `{"t":"queue","index":1,"items":[{"id":"…","title":"…","artist":"…","durationSec":200}]}` cada vez que cambia la cola (máx. 100 elementos). Y: `welcome`, `pong`, `lyricsOk`, `stemReady`, `stemAck`, `stemOk`, `error`:
 `{"t":"error","code":"BAD_CODE","message":"…","n":3,"retryAfterSec":60}` (`n` y `retryAfterSec` solo si aplican).
 
+### 4.6 Precisiones de la implementación (REAL desde T1k) — Claude A: esto es lo que el celular debe esperar
+- **El servidor está abierto mientras la app de la tele esté viva** (no solo en la pantalla Emparejar), así los celulares ya emparejados reconectan solos con `hello`. Si la tele no está en la pantalla Emparejar, `pair` da `NOT_PAIRING`. NSD (`_musictv._tcp`) se anuncia al abrir el servidor; no se pudo probar en una red real.
+- **`n`**: si el celular manda `n` (número entero o texto corto), **toda** respuesta a ese mensaje lo repite (`error`, `welcome`, `pong`, `lyricsOk`). Los mensajes que la tele manda por su cuenta (`state`, `queue`, errores del reproductor) no llevan `n`.
+- **`deviceId`** del celular: `^[A-Za-z0-9_.:-]{1,64}$` (si falta o no cumple, la tele le inventa uno). Emparejar con un `deviceId` que ya existe lo REEMPLAZA (token nuevo). `name`: sin caracteres de control, máx. 40.
+- **Tras `welcome` la tele manda de una vez** el último `state` y `queue` que tenga; después `state` en cada cambio y cada ~500 ms mientras suene (aunque la pantalla de la tele esté apagada), y `queue` en cada cambio. `state` trae además de lo del 4.5: `autoplay` (bool), `queueIndex` (int) y, si hay, `error` (código). `stem` va en minúsculas (`both|voice|music`).
+- **Errores de la tele llegan al celular**: cualquier error del núcleo (`QUEUE_FULL`, `NOT_FOUND`, `NO_NETWORK`, `PLAYBACK_FAILED`, `STORAGE_FULL`…) se manda a todos los celulares conectados como `{"t":"error","code":…,"message":…}` sin `n`.
+- **Códigos**: se aceptan 5 malos seguidos (de cualquier conexión) y al 5.º la respuesta ya es `LOCKED` con `retryAfterSec` (60 s, luego 120, 240… tope 600). Un código que acaba de caducar da `CODE_EXPIRED` y NO cuenta como malo. El código es **de un solo uso** y se renueva al emparejar. `TOO_MANY_DEVICES` y `TOO_MANY_CLIENTS` no gastan ni el código ni el contador.
+- **Límites**: antes de identificarse, líneas de hasta 4 KB (si no, `TOO_BIG`); después 64 KB, y 512 KB solo `lyrics`. Más de 80 mensajes por segundo corta la conexión. Hasta 6 conexiones abiertas en total y 2 identificadas. Sin identificarse en 10 s se cierra; ya identificado, 60 s sin recibir nada cierra (por eso el `ping` cada 15 s).
+- **Comandos**: `source` solo `youtube`/`offline` (si falta, `youtube`); `title`/`artist` opcionales (máx. 200); `seek.sec` 0…1 000 000; `volume.v` entero 0…100; `index/from/to` enteros 0…1000; `autoplay.on` booleano de verdad. Lo que no cumple da `BAD_MESSAGE` (o `BAD_ID`) y no se ejecuta. Si el celular manda solo el `id` (sin título), la tele completa título/artista/duración cuando YouTube responde y lo refleja en `queue`.
+- **`lyrics`**: responde `lyricsOk{id,level}` o `LYRICS_BAD` (ver sección 5; acepta `agent`/`bg`).
+- La conexión es TCP **sin cifrar** dentro de la red de la casa (el token viaja una sola vez, en el `welcome`). Cualquiera en tu Wi-Fi que espíe esa conversación podría verlo; es un costo conocido y aceptado del diseño.
+
+### 4.7 Partes separadas (REAL desde T1l)
+- **Subida (celular → tele):** exactamente como en 4.4. Detalles de la tele: `bytes` 1…26 214 400 (más = `STEM_TOO_BIG`), `sha256` 64 hex, `part` `voice` o `music`; **una sola subida a la vez en toda la tele** (`BUSY` si otro celular está subiendo; una subida que lleva 30 s sin moverse se descarta y deja pasar a otra). Trozos de **hasta 32 KB** (sin decodificar), `seq` empieza en 0 y **debe ir sin saltos** (si no, `BAD_MESSAGE` y se cancela todo lo recibido de esa parte); la tele confirma cada trozo con `stemAck` apenas lo escribe. Si llegan más bytes de los anunciados, o el tamaño final o el hash no coinciden: `STEM_BAD` (o `BAD_MESSAGE`) y **no queda nada**. Si el celular se corta a la mitad, se borra lo recibido. Sin espacio (límite de Guardadas o piso de 600 MB libres): `STORAGE_FULL` ya en `stemBegin`. Las partes se pueden mandar en cualquier orden y por separado (voz ahora, música después).
+- **Dónde quedan:** junto a la canción (`<id>.voice` / `<id>.music`), cuentan dentro del límite de Guardadas y `SavedTrack.hasStems` = están las dos. Si la canción **no está guardada** (solo se oyó por internet), sus partes se conservan igual pero **solo las de las 6 canciones más recientes**; las demás se borran solas (y las de más de 7 días). `CoreEvent.StemsReceived(trackId)` sale cuando ya están **las dos** partes de esa canción.
+- **`state.stemsAvailable`** = la canción que suena tiene **las dos** partes. **`state.stem`** = lo que suena ahora (`both`/`voice`/`music`).
+- **`setStem(mode)`** (también desde el celular con `{"t":"stem","mode":"voice"}`): cambia al archivo de esa parte **en el mismo punto** de la canción y **respetando pausa/reproducción** (en pausa cambia sin empezar a sonar). Volver a `BOTH` vuelve a la canción completa (guardada: del archivo; si no, de internet, puede tardar un par de segundos). Si la canción no tiene esa parte: error `NOT_FOUND` y no cambia nada. Sin canción sonando solo se anota para la próxima.
+- **La elección se mantiene entre canciones:** si dejas "solo música" y pasas a otra canción que tenga las partes, suena solo música; si no las tiene, suena completa (y `state.stem` dice `both`) y al llegar a una que sí las tenga vuelve a "solo música".
+- Si la parte no se puede leer: error `PLAYBACK_FAILED`, la tele vuelve sola a la canción completa desde el mismo punto y la elección vuelve a `BOTH`.
+- Las partes no tienen letra propia: la letra es la de la canción (no se reinicia al cambiar de parte). Las dos partes y la canción completa deben durar casi lo mismo; si el celular separó otra versión del audio, el karaoke puede quedar corrido unos décimas de segundo (la tele no corrige eso).
+
 ## 5. Letras en la tele (REAL desde T1h)
 
 **Cómo la ve la interfaz:** al empezar cada canción `lyrics` pasa a `level="loading"` (con `trackId`). Después, **progresivo**: en cuanto llega una letra con tiempos se publica (`line`), y si más tarde llega una mejor (`word`) se REEMPLAZA (la UI solo observa el StateFlow; `trackId` te dice a qué canción pertenece). Si ninguna fuente tiene nada: `level="none"`. `plain` = solo texto sin tiempos (`lines` vacío, texto en `plain`). `source` = quién respondió (`"phone"` si la mandó el celular), `provider` = proveedor real cuando `source` es un agregador (LiriQo o LyricsPlus). **La UI debe mostrar `source` y `provider` cuando existan** (lo piden las condiciones de LiriQo; C ya lo hace).
@@ -190,6 +223,14 @@ Entre fuentes del mismo nivel: palabra = BetterLyrics > QQ > Unison > LiriQo > L
 
 **Letra que manda el celular** (mensaje `lyrics`, ver 4.3): `format:"json"` = `{level?, lines:[{t,text,agent?,bg?,words:[{t,d,text}],bgText?,bgWords?}], plain}` (el nivel se calcula de lo que trae; `source` queda `"phone"`); `format:"lrc"` = LRC normal **o LRC "enhanced" con palabras** (`[mm:ss.xx]<mm:ss.xx>hola <mm:ss.xx>mundo` → palabra por palabra; sin marcas de tiempo → solo texto). Límites: ≤ 5000 líneas y ≤ 120 000 palabras, archivo ≤ 1 MB; si no se puede leer → `LYRICS_BAD`. Se guarda en disco (una por `id`, máx. 300), cuenta dentro del límite de Guardadas, y reemplaza al instante la letra de esa canción si está sonando (evento `LyricsReceived(id)`). El servidor de emparejado (paso 4) la entrega con `MusicTvCoreImpl.onPhoneLyrics(id, format, text)` → nivel o `null`.
 
+### 5.1 Elegir la letra a mano (T1n)
+
+- **`LyricsOption(id, source, provider, level)`**: `id` = identificador **opaco** (la UI solo lo devuelve a `chooseLyrics`; hoy es la fuente en minúsculas sin espacios, p. ej. `lrclib`, `qqmusic`, `liriqo`; si dos opciones chocaran lleva `_2`). `source` = nombre para mostrar (`"LrcLib"`, `"QQ Music"`…). `provider` = proveedor real cuando es un agregador (LiriQo/LyricsPlus), si no `null`. `level` = `"word"` | `"line"` | `"plain"`. **La UI debe mostrar `source` (y `provider` si existe).**
+- **`suspend fun lyricsOptions(track)`**: consulta **las 8 fuentes a la vez** (sin importar si ya hay una letra) y devuelve **solo las que tienen letra**, ordenadas **palabra por palabra → línea → sin tiempos** (dentro de cada nivel, el orden normal de prioridad de arriba). Tarda como máximo ~8 s (casi siempre 1–3 s). Lista vacía = ninguna fuente tiene letra o no hay internet (no lanza). Id de canción inválido → `CoreException(BAD_ID)`. Si se cancela la corrutina, se corta la espera. **Es una consulta pesada: la UI debe pedirla solo cuando el usuario abre el selector, y mostrar "buscando…".**
+- **Memoria:** las opciones quedan guardadas **solo de la ÚLTIMA canción consultada** (se reemplazan al pedir otra). Ocupan lo que ocupa una letra (unos KB).
+- **`fun chooseLyrics(trackId, optionId)`**: carga esa opción en `lyrics` **como si la hubiera mandado el celular**: se guarda en disco (cuenta dentro del límite de Guardadas), gana sobre la automática (también la próxima vez que suene la canción) y, si esa canción está sonando, `lyrics` cambia al instante. Mantiene su `source`/`provider` originales (no pasa a `"phone"`). **No** emite `CoreEvent.LyricsReceived` (ese es solo del celular). Errores por `events`: `BAD_ID` (id mal formado), `NOT_FOUND` ("Esa letra ya no está en la lista. Vuelve a pedir las opciones.": la opción no existe o es de otra canción), `LYRICS_BAD`.
+- **Pendiente / límite conocido:** todavía no hay una opción "Automática" para volver a la letra de internet de siempre una vez elegida otra a mano. Si la quieren, la agrego (una opción especial `"auto"`).
+
 ## 6. Presupuesto de memoria para la interfaz (C)
 Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90–120 MB (todo estimado, nada medido). Pedido a C: interfaz bajo ~35 MB.
 - **Pedido a C por la GPU Mali-450 (datos reales de la tele):**
@@ -201,7 +242,7 @@ Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90
 - Fondo espacial con `Canvas`, pocas estrellas (menos si `lowRam`), 30 cuadros por segundo.
 - Sin blur, sin imágenes más grandes que la pantalla, sin animaciones infinitas aparte del fondo, listas perezosas.
 - Todo usable solo con flechas y OK, foco siempre visible.
-- Miniaturas: una sola caché de ~6 MB que yo expongo (`ThumbCache`, pendiente); no uses Glide/Coil.
+- Miniaturas/portadas: una sola caché de ~6 MB que expongo con `core.cover(url, px)` (real desde T1j, ver 2.3); no uses Glide/Coil.
 
 ## 7. Guardadas
 - La tele tiene **8 GB en total** (el sistema ya usa buena parte). Límite por defecto: el menor entre **512 MB** y **el 20 % del espacio libre**; opciones 128 / 256 / 512 / 1024 MB.
@@ -210,6 +251,11 @@ Total de la app bajo ~280 MB; Java+nativo bajo ~160 MB. Estimado de lo mío: ~90
 - Cuentan dentro del límite: audio, letra y partes separadas. (Real desde T1i; detalles en 2.2.)
 
 ## Cambios
+- v0.14 (2026-12-19): **T1n — elegir la letra.** API nueva: `LyricsOption`, `lyricsOptions(track)`, `chooseLyrics(trackId, optionId)` (sección 5.1). Nada de lo anterior cambió. `FakeMusicTvCore`: `lyricsOptions` = lista vacía, `chooseLyrics` no hace nada.
+- v0.13 (2026-12-19): **T1m — el primer intento ya no falla.** Si la primera lectura de YouTube de una canción falla por lenta/rara (`YT_FAILED`/`YT_NETWORK`), el núcleo **reintenta una vez en silencio** (sigue `buffering`, sin evento de error) antes de avisar; `YT_BLOCKED`, `YT_UNAVAILABLE` y `YT_NO_AUDIO` NO se reintentan. Además ~1,5 s después de abrir la app "calienta" YouTube en segundo plano (una lectura de prueba, ~1 MB). Efecto para la UI: un error de reproducción ahora puede tardar ~1 s más en aparecer. API sin cambios.
+- v0.12 (2026-12-19): **T1l — paso 5, partes separadas (voz / música).** `StemReceiver` (recibe, valida y guarda las partes que sube el celular: una a la vez, SHA-256, tope 25 MB, sin restos si falla), `setStem` real (cambia de archivo en el mismo punto y respetando pausa), `stemsAvailable`/`stem` reales, la elección se mantiene entre canciones, `StemsReceived`, partes de canciones sin guardar limitadas a las 6 más recientes. El servidor aguanta hasta 500 mensajes por segundo (antes 80) por los trozos de subida. API de `api/` sin cambios. Sección 4.7 nueva. Probado en un PC con TCP real (45 comprobaciones nuevas: subir, oír, pausa, mantener elección, parte ilegible, hash malo, seq salteado, BUSY, cortes, recorte de las 6 más recientes, sin espacio); NO con Android real ni con partes reales del celular (el formato real —.m4a del celular— no se pudo probar con ExoPlayer).
+- v0.11 (2026-12-18): **T1k — paso 4, emparejar y controlar desde el celular.** Paquete `core/pair/` (`PairingHub` servidor TCP con hilos propios, `DeviceStore` con solo el hash del token, `NsdAnnouncer`), `startPairing/stopPairing/revokeDevice/revokeAll/unlockPairing` reales, `state`/`queue` al celular, comandos del celular, errores reenviados, completado de título/artista cuando el celular manda solo el id, reloj de 500 ms que sigue con la pantalla oculta si hay celular. Nuevo código `TOO_MANY_CLIENTS`. API de `api/` sin cambios. Sección 4.6 nueva. Probado en un PC con conexiones TCP reales a 127.0.0.1 (87 comprobaciones: emparejar, token, comandos, validación, letras, revocar, 5 celulares, 2 a la vez, bloqueo global con reloj controlado, límites de tamaño, tiempos de espera); NO con Android real, ni con una red Wi-Fi real, ni con el NSD de verdad.
+- v0.10 (2026-12-18): **T1j — búsqueda estilo Metrolist + portadas** (pedido de Maycol). `Track.isSong` (campo nuevo con valor por defecto: el código de C sigue compilando), `search` = canciones de YouTube Music primero y luego videos, `MusicTvCore.cover(url, sizePx)` y `ThumbCache`. **Esto SÍ obliga a C a agregar `cover` a su pantalla** para ver las portadas (el núcleo falso ya la implementa devolviendo `null`). Código `TOO_MANY_CLIENTS` reservado para el paso 4. Probado en un PC con piezas falsas; el filtro `MUSIC_SONGS` de NewPipeExtractor NO se pudo verificar contra la biblioteca real ni contra YouTube (ver riesgos).
 - v0.9 (2026-12-16): **T1i — paso 3, Guardadas** (SavedStore: descarga en trozos con Range, cancelar sin dejar restos, límite de espacio, piso de 600 MB libres, reproducir sin internet, letra guardada con la canción) y **`LyricsLine.agent`/`bg`** (pedido de Maycol). API: `LyricsLine` gana dos campos con valor por defecto (el código de C sigue compilando sin cambios); nada más cambió en `api/`. Sección 2.2 nueva; sección 5 ampliada. Probado en un PC con piezas falsas de Android y un servidor HTTP local que simula YouTube (~30 comprobaciones nuevas de Guardadas); NO con Android de verdad ni con YouTube real.
 - v0.8 (2026-12-15): **T1h — paso 2, letras.** `core/lyrics/` (`LyricsSource` con 8 fuentes y búsqueda progresiva, `LyricsStore`, limpieza de título), `lyrics` real en `MusicTvCoreImpl`, `onPhoneLyrics` para el paso 4, LRC enhanced. La API (`api/`) NO cambió: C no tiene que tocar nada (ya maneja `loading`/`none`/`plain` y muestra `source`/`provider`). Sección 5 reescrita. Núcleo + letras compilados con el compilador de Kotlin en un PC y probados con ~130 comprobaciones usando piezas falsas de Android y de internet (no con Android de verdad).
 - v0.7 (2026-12-15): **T1g — paso 1, reproducción real** (ExoPlayer + NewPipeExtractor v0.27.1, solo audio): `MusicTvCoreImpl`, `TvPlayer`, `PlaybackService` real (MediaSessionService), `CoreProvider` devuelve el núcleo real; código `NOT_READY`; sección 2.1. La API (`api/`) NO cambió salvo la constante `Err.NOT_READY`: C no tiene que tocar nada. Gradle: `android.useAndroidX=true`, media3 1.11.1, NewPipeExtractor, desugaring; reglas R8 nuevas. Sigue SIN COMPILAR.

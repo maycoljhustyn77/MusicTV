@@ -34,6 +34,37 @@ class MainActivity : Activity() {
     private var reactivarMeteoro = 0L
     private val relojLetra = RelojLetra()
     private var seekObjetivo: Double? = null
+    private var letraRef: Letra? = null
+    private var tabLetra: View? = null
+    private var ultimoEstadoMs = 0L
+    private var nE = 0; private var nR = 0; private var nB = 0   // diagnóstico: estados recibidos, refrescos de pantalla, ciclos de la barra
+    private var errorUi: String? = null
+    /** Si algo de la pantalla falla, no se rompe todo: se anota el error en el medidor y se sigue. */
+    private fun seguro(nombre: String, f: () -> Unit) {
+        try { f() } catch (e: Throwable) {
+            val l = e.stackTrace.firstOrNull { it.className.startsWith("com.musictv") } ?: e.stackTrace.firstOrNull()
+            errorUi = "$nombre: ${e.javaClass.simpleName} ${e.message ?: ""} @${l?.fileName}:${l?.lineNumber}"
+        }
+    }
+    /** Botón "Fuentes": consulta todas las fuentes de letra y deja elegir; solo salen las que SÍ tienen esa canción. */
+    private fun fuentes(t: Track) {
+        var listo = false; var job: Job? = null
+        val espera = AlertDialog.Builder(this).setTitle("Fuentes de letra").setMessage("Buscando en todas las fuentes…")
+            .setNegativeButton("Cerrar", null).setOnDismissListener { if (!listo) job?.cancel() }.show()
+        job = scope.launch {
+            val ops = try { core.lyricsOptions(t) } catch (e: CoreException) { aviso(textoError(e.code, "No se pudieron consultar las fuentes")); emptyList() }
+            listo = true; espera.dismiss()
+            if (ops.isEmpty()) { aviso("Ninguna fuente tiene letra para esta canción"); return@launch }
+            val ahora = core.lyrics.value
+            val nombres = ops.map { o ->
+                val nivel = when (o.level) { "word" -> "Palabra por palabra"; "line" -> "Por línea"; else -> "Sin tiempos" }
+                (if (o.source == ahora.source && o.provider == ahora.provider) "✓ " else "") + nivel + " · " + o.source + (o.provider?.let { " ($it)" } ?: "")
+            }.toTypedArray()
+            AlertDialog.Builder(this@MainActivity).setTitle("Elige la letra").setItems(nombres) { _, i -> core.chooseLyrics(t.id, ops[i].id); aviso("Cargando la letra de " + ops[i].source) }
+                .setNegativeButton("Cerrar", null).show()
+        }
+    }
+    private fun refrescar() { nR++; seguro("pantalla") { alCambiar() } }
     private val limpiarSeek = Runnable { seekObjetivo = null }
     private var atrasDialogo: AlertDialog? = null
     private var ultimoLento = 0L
@@ -47,18 +78,18 @@ class MainActivity : Activity() {
             val m = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             fun mb(k: String) = (m.getMemoryStat(k)?.toInt() ?: 0) / 1024
             val ms = if (cuadros > 0) nanos / cuadros / 1_000_000 else 0
-            medidor.text = "UI-C8 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
-                if (meteoro.activo) "" else " · meteoro apagado"
+            medidor.text = "UI-C13 · Total ${m.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuadros / 2} c/s · $ms ms" +
+                (if (meteoro.activo) "" else " · meteoro apagado") + " · estado hace ${(SystemClock.uptimeMillis() - ultimoEstadoMs) / 1000}s · e$nE r$nR b$nB" + (errorUi?.let { " | ERR: $it" } ?: "")
             cuadros = 0; nanos = 0
             if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }
             if (SystemClock.uptimeMillis() - ultimoLento > 10_000) lentos = 0 // 10 s sin cuadros lentos: se perdona
-            alCambiar()
+            refrescar()
             reloj.postDelayed(this, 2000)
         }
     }
     private val barra = object : Runnable {
         var accion: () -> Unit = {}
-        override fun run() { accion(); reloj.postDelayed(this, 500) }
+        override fun run() { nB++; seguro("barra") { accion() }; reloj.postDelayed(this, 500) }
     }
 
     override fun onCreate(s: Bundle?) {
@@ -69,10 +100,10 @@ class MainActivity : Activity() {
         raiz = FrameLayout(this)
         meteoro = Meteoro(this)
         caja = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(48), dp(27), dp(48), dp(27)); clipChildren = false }
-        medidor = TextView(this).apply { textSize = 11f; setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
+        medidor = TextView(this).apply { textSize = 11f; maxLines = 3; maxWidth = dp(700); setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
         raiz.addView(caja)
         raiz.addView(meteoro, FrameLayout.LayoutParams(dp(180), dp(3)))
-        raiz.addView(medidor, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+        raiz.addView(medidor, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
         setContentView(raiz)
         // Cuadros realmente dibujados; si el meteoro coincide con cuadros lentos, se apaga.
         window.addOnFrameMetricsAvailableListener({ _, f, _ ->
@@ -80,12 +111,12 @@ class MainActivity : Activity() {
             cuadros++; nanos += d
             if (meteoro.alpha > 0 && d > 50_000_000) { ultimoLento = SystemClock.uptimeMillis(); if (++lentos >= 25) { meteoro.activo = false; meteoro.parar(); reactivarMeteoro = SystemClock.uptimeMillis() + 60_000 } }
         }, reloj)
-        scope.launch { core.state.collect { relojLetra.actualizar(it); raiz.keepScreenOn = it.playing; alCambiar() } }
-        scope.launch { core.lyrics.collect { alCambiar() } }
-        scope.launch { core.pairing.collect { alCambiar() } }
-        scope.launch { core.queue.collect { alCambiar() } }
-        scope.launch { core.storage.collect { alCambiar() } }
-        scope.launch { core.downloads.collect { alCambiar() } }
+        scope.launch { core.state.collect { ultimoEstadoMs = SystemClock.uptimeMillis(); nE++; seguro("reloj") { relojLetra.actualizar(it) }; raiz.keepScreenOn = it.playing; refrescar() } }
+        scope.launch { core.lyrics.collect { refrescar() } }
+        scope.launch { core.pairing.collect { refrescar() } }
+        scope.launch { core.queue.collect { refrescar() } }
+        scope.launch { core.storage.collect { refrescar() } }
+        scope.launch { core.downloads.collect { refrescar() } }
         scope.launch { core.saved.collect { alCambiar() } }
         scope.launch { core.events.collect {
             when (it) {
@@ -105,6 +136,8 @@ class MainActivity : Activity() {
     private fun textoBase(c: String, m: String) = when (c) {
         "STORAGE_FULL" -> "No hay espacio. Borra alguna guardada."
         "QUEUE_FULL" -> "La cola está llena (100)."
+        "TOO_MANY_CLIENTS" -> "Ya hay 2 celulares conectados."
+        "BAD_ID" -> "Esa canción no se reconoce."
         "NOT_READY" -> "Esa función todavía no está lista."
         "NO_NETWORK" -> "La tele no tiene internet."
         "YT_FAILED" -> "No se pudo abrir ese video."
@@ -162,7 +195,7 @@ class MainActivity : Activity() {
                     }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
                 }
                 val t = datos[i]; val col = fila.getChildAt(1) as LinearLayout
-                (col.getChildAt(0) as TextView).text = t.title; (col.getChildAt(1) as TextView).text = t.artist
+                (col.getChildAt(0) as TextView).text = t.title; (col.getChildAt(1) as TextView).text = if (!t.isSong && t.source == "youtube") t.artist + " · video" else t.artist
                 miniatura(fila.getChildAt(0) as Caratula, t.thumbnailUrl)
                 return fila
             }
@@ -181,6 +214,9 @@ class MainActivity : Activity() {
     private var urlCaratula: String? = null
     private var carView: Caratula? = null
     private var tabInicial = 1
+    private var volverA = P.INICIO
+    private var ultimaBusqueda = ""
+    private var ultimosResultados = listOf<Track>()
     private var relId: String? = null
     private var relItems = listOf<Track>()
     private var ultimaLista: ListView? = null
@@ -201,54 +237,35 @@ class MainActivity : Activity() {
         en.addView(this, LinearLayout.LayoutParams(dp(210), dp(150)).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) })
     }
 
-    /** Una sola carátula en memoria (≤ 360×360, 16 bits ≈ 0,26 MB); sin librerías. */
+    /** Portadas: las baja el núcleo (core.cover, UNA caché compartida de ~6 MB); aquí no se guarda ninguna. */
     private fun cargarCaratula(url: String?) {
         if (url == urlCaratula) return
-        urlCaratula = url; imgActual = null; carView?.img = null
+        urlCaratula = url; carView?.img = null
         if (url == null) return
-        scope.launch {
-            val b = withContext(Dispatchers.IO) { try { descargar(url) } catch (e: Exception) { null } }
-            if (url == urlCaratula) { imgActual = b; carView?.img = b }
-        }
+        scope.launch { val b = core.cover(url, 360); if (url == urlCaratula) carView?.img = b }
     }
-    private fun descargar(u: String, lado: Int = 360): Bitmap? {
-        val cx = URL(u).openConnection() as HttpURLConnection
-        cx.connectTimeout = 8000; cx.readTimeout = 8000
-        val bytes = cx.inputStream.use { it.readBytes() }
-        if (bytes.size > 3_000_000) return null
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
-        var s = 1
-        while (minOf(o.outWidth, o.outHeight) / (s * 2) >= lado) s *= 2
-        val b = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = s; inPreferredConfig = Bitmap.Config.RGB_565 }) ?: return null
-        val m = minOf(b.width, b.height)
-        return if (b.width == b.height) b else Bitmap.createBitmap(b, (b.width - m) / 2, (b.height - m) / 2, m, m).also { b.recycle() }
-    }
-    /** Miniaturas de las listas: 2 descargas a la vez y máximo 40 en memoria (≈ 1 MB). */
-    private val mini = android.util.LruCache<String, Bitmap>(40)
-    private val hilos = java.util.concurrent.Executors.newFixedThreadPool(2)
     private fun miniatura(car: Caratula, url: String?) {
-        car.tag = url
-        val c = if (url == null) null else mini.get(url)
-        car.img = c
-        if (url == null || c != null) return
-        hilos.execute {
-            if (car.tag != url) return@execute // la fila ya muestra otra canción
-            val b = try { descargar(url, 120) } catch (e: Exception) { null }
-            if (b != null) runOnUiThread { mini.put(url, b); if (car.tag == url) car.img = b }
-        }
+        car.tag = url; car.img = null
+        if (url == null) return
+        scope.launch { val b = core.cover(url, 120); if (car.tag == url) car.img = b }
     }
     private fun relacionadas(t: Track?) {
         if (t == null || t.id == relId) return
         relId = t.id; relItems = emptyList()
         scope.launch {
-            try { relItems = core.related(t) } catch (e: CoreException) { aviso("No se pudieron cargar las relacionadas") }
+            try {
+                // Solo canciones de YouTube Music: se busca por el artista (el núcleo las trae primero) y se saca la que suena.
+                val q = if (t.artist.isNotBlank()) t.artist else t.title
+                val canciones = core.search(q).filter { it.isSong && it.id != t.id }
+                relItems = if (canciones.isNotEmpty()) canciones.take(20) else core.related(t)
+            } catch (e: CoreException) { aviso("No se pudieron cargar las relacionadas") }
             alCambiar()
         }
     }
 
     private fun ir(p: P) {
-        carView = null
+        carView = null; urlCaratula = null; letraRef = null; tabLetra = null
+        if (p == P.REPRODUCTOR && pantalla != P.REPRODUCTOR) volverA = pantalla
         if (pantalla == P.CELULAR) core.stopPairing()
         pantalla = p; alCambiar = {}; barra.accion = {}; caja.removeAllViews()
         when (p) {
@@ -271,23 +288,28 @@ class MainActivity : Activity() {
                     hint = "Escribe una canción y pulsa Buscar"; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_SEARCH
                     setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); background = estados(); setPadding(dp(16), dp(10), dp(16), dp(10))
                 }
-                caja.addView(campo, -1, -2)
+                val filaB = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; clipChildren = false }
+                caja.addView(filaB, -1, -2)
+                filaB.addView(campo, LinearLayout.LayoutParams(0, -2, 1f))
+                campo.setText(ultimaBusqueda)
                 texto("OK: escuchar · OK apretado: más opciones", 14f)
                 val poner = lista({ _, t -> tocar { core.play(t) } }, { _, t -> menu(t.title,
                     "Escuchar ahora" to { tocar { core.play(t) } },
                     "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
                     "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") },
                     "Guardar para oír sin internet" to { core.save(t); aviso("Guardando…") }) })
+                poner(ultimosResultados)
+                boton("Borrar", filaB) { campo.setText(""); ultimaBusqueda = ""; ultimosResultados = emptyList(); poner(emptyList()); campo.requestFocus() }
                 var trabajo: Job? = null
                 campo.setOnEditorActionListener { _, _, _ ->
                     trabajo?.cancel()
                     trabajo = scope.launch {
-                        try { val r = core.search(campo.text.toString()); poner(r); if (r.isEmpty()) aviso("Sin resultados") }
+                        try { val q = campo.text.toString().trim(); val r = core.search(q); ultimaBusqueda = q; ultimosResultados = r; poner(r); if (r.isEmpty()) aviso("Sin resultados") }
                         catch (e: CoreException) { aviso(textoError(e.code, "No se pudo buscar")) }
                     }
                     false
                 }
-                campo.requestFocus()
+                if (ultimosResultados.isEmpty()) campo.requestFocus() else ultimaLista?.requestFocus()
             }
             P.GUARDADAS -> {
                 texto("Guardadas", 28f)
@@ -332,7 +354,7 @@ class MainActivity : Activity() {
                 hor.addView(izq, LinearLayout.LayoutParams(dp(270), -1))
                 val der = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false }
                 hor.addView(der, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(36) })
-                Caratula(this).also { it.img = imgActual; carView = it; izq.addView(it, LinearLayout.LayoutParams(dp(240), dp(240)).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
+                Caratula(this).also { carView = it; izq.addView(it, LinearLayout.LayoutParams(dp(240), dp(240)).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
                 val titulo = texto("", 20f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setPadding(0, dp(8), 0, 0) }
                 val artista = texto("", 15f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setTextColor(Color.parseColor("#B9B0E8")) }
                 val bar = BarraT(this); izq.addView(bar, LinearLayout.LayoutParams(-1, dp(24)).apply { topMargin = dp(6) })
@@ -382,12 +404,25 @@ class MainActivity : Activity() {
                     "Escuchar ahora" to { core.play(t) }, "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
                     "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") }) }, panel)
                 val lvRel = ultimaLista!!
+                letra.verHint = false; letraRef = letra
+                val sync = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                val lbl = TextView(this).apply { textSize = 13f; setTextColor(Color.parseColor("#D9D2FF")); setPadding(dp(10), 0, dp(10), 0) }
+                fun etiqueta() { lbl.text = "Sincronía %+.1f s".format(letra.ajuste) }
+                chip("Sinc −", sync) { letra.ajustar(-0.1); etiqueta() }
+                sync.addView(lbl, -2, -2)
+                chip("Sinc +", sync) { letra.ajustar(0.1); etiqueta() }
+                panel.addView(sync, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(6) })
+                val fuentesBox = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                chip("Fuentes", fuentesBox) { val tr = core.state.value.track; if (tr == null) aviso("No suena nada") else fuentes(tr) }
+                panel.addView(fuentesBox, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { bottomMargin = dp(6); rightMargin = dp(8) })
                 val vistas = arrayOf<View>(lvSig, letra, lvRel)
                 val nombres = arrayOf("SIGUIENTES", "LETRA", "RELACIONADAS")
                 val tabs = arrayOfNulls<TextView>(3); val rayas = arrayOfNulls<View>(3)
                 var activa = -1
                 fun pestana(i: Int) {
                     activa = i
+                    sync.visibility = if (i == 1 && letra.datos.level != "plain") View.VISIBLE else View.GONE
+                    fuentesBox.visibility = if (i == 1) View.VISIBLE else View.GONE
                     for (k in 0..2) {
                         vistas[k].visibility = if (k == i) View.VISIBLE else View.GONE
                         rayas[k]!!.visibility = if (k == i) View.VISIBLE else View.INVISIBLE
@@ -400,12 +435,13 @@ class MainActivity : Activity() {
                     val t = TextView(this).apply {
                         text = nombres[i]; textSize = 14f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                         isFocusable = true; isClickable = true; background = estadosTab(); setPadding(0, dp(10), 0, dp(10))
-                        setOnClickListener { pestana(i) }   // se elige con OK, no al pasar el foco
+                        setOnClickListener { pestana(i); if (i == 1 && letra.datos.level == "plain") letra.requestFocus() }   // se elige con OK; si la letra es sin tiempos, OK entra a moverla
                     }
                     val r = View(this).apply { setBackgroundColor(AMARILLO) }
                     col.addView(t, -1, -2); col.addView(r, LinearLayout.LayoutParams(-1, dp(3)).apply { setMargins(dp(20), dp(2), dp(20), 0) })
                     filaT.addView(col, LinearLayout.LayoutParams(0, -2, 1f)); tabs[i] = t; rayas[i] = r
                 }
+                tabLetra = tabs[1]
                 fun mmss(s: Double) = "%d:%02d".format(s.toInt() / 60, s.toInt() % 60)
                 barra.accion = {
                     val s = core.state.value; val x = pos().coerceAtMost(s.durationSec)
@@ -426,8 +462,10 @@ class MainActivity : Activity() {
                     stem.text = when (s.stem) { StemMode.BOTH -> "Completo"; StemMode.VOICE -> "Solo voz"; StemMode.MUSIC -> "Solo música" }
                     val tr0 = s.track; val pc = if (tr0 != null) core.downloads.value[tr0.id] else null
                     dl.text = when { tr0 == null -> "Descargar"; core.saved.value.any { it.track.id == tr0.id } -> "Guardada ✓"; pc != null -> "Bajando $pc%"; else -> "Descargar" }
+                    etiqueta()
                     cargarCaratula(s.track?.thumbnailUrl)
                     if (letra.datos != l) letra.datos = l
+                    sync.visibility = if (activa == 1 && letra.datos.level != "plain") View.VISIBLE else View.GONE
                     letra.despertar()
                     pSig(q.items.mapIndexed { i, t -> if (i == q.index) t.copy(title = "▶ " + t.title) else t })
                     if (activa == 2) { relacionadas(s.track); pRel(relItems) }
@@ -464,7 +502,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        alCambiar(); barra.accion()
+        refrescar(); seguro("barra") { barra.accion() }
     }
 
     override fun onKeyDown(k: Int, e: KeyEvent): Boolean {
@@ -477,7 +515,8 @@ class MainActivity : Activity() {
     }
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (pantalla != P.INICIO) { ir(P.INICIO); return }
+        if (pantalla == P.REPRODUCTOR && letraRef?.isFocused == true && letraRef?.datos?.level == "plain") { tabLetra?.requestFocus(); return }
+        if (pantalla != P.INICIO) { ir(if (pantalla == P.REPRODUCTOR) volverA else P.INICIO); return }
         if (atrasDialogo?.isShowing == true) { salir(); return }
         atrasDialogo = AlertDialog.Builder(this).setTitle("¿Salir de MusicTV?").setMessage("Se va a detener la música. Pulsa Atrás otra vez para salir.")
             .setPositiveButton("Salir") { _, _ -> salir() }.setNegativeButton("Quedarme", null)
@@ -488,11 +527,16 @@ class MainActivity : Activity() {
         core.shutdown(); finishAndRemoveTask()
         reloj.postDelayed({ Process.killProcess(Process.myPid()) }, 300)
     }
+    override fun onStart() {
+        super.onStart()
+        core.resumeUi(); if (pantalla == P.CELULAR) core.startPairing()
+        meteoro.empezar(); reloj.post(medir); reloj.post(barra)
+    }
     override fun onStop() {
-        reloj.removeCallbacks(medir); reloj.removeCallbacks(barra); meteoro.parar(); imgActual = null; urlCaratula = null; carView?.img = null
+        reloj.removeCallbacks(medir); reloj.removeCallbacks(barra); meteoro.parar(); urlCaratula = null; carView?.img = null
         if (pantalla == P.CELULAR) core.stopPairing()
         core.releaseUi()
         super.onStop()
     }
-    override fun onDestroy() { hilos.shutdown(); scope.cancel(); super.onDestroy() }
+    override fun onDestroy() { scope.cancel(); super.onDestroy() }
 }

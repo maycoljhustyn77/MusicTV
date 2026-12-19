@@ -158,6 +158,12 @@ class FakeMusicTvCore(override val lowRam: Boolean = true) : MusicTvCore {
 
     override suspend fun related(track: Track): List<Track> = tracks.filter { it.id != track.id }
 
+    override suspend fun lyricsOptions(track: Track): List<LyricsOption> = emptyList()
+
+    override fun chooseLyrics(trackId: String, optionId: String) {}
+
+    override suspend fun cover(url: String, sizePx: Int): android.graphics.Bitmap? = null
+
     override fun releaseUi() { /* nada que soltar en el falso */ }
     override fun resumeUi() {}
     override fun shutdown() { scope.cancel() }

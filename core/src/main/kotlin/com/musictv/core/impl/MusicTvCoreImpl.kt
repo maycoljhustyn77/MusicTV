@@ -12,14 +12,23 @@ import com.musictv.core.api.*
 import com.musictv.core.lyrics.LyricsSource
 import com.musictv.core.lyrics.LyricsStore
 import com.musictv.core.lyrics.TitleClean
+import com.musictv.core.pair.DeviceStore
+import com.musictv.core.pair.NsdAnnouncer
+import com.musictv.core.pair.PairingHub
 import com.musictv.core.saved.SavedStore
+import com.musictv.core.saved.StemReceiver
+import com.musictv.core.thumb.ThumbCache
 import com.musictv.core.yt.YoutubeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -42,6 +51,16 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-net").apply { isDaemon = true } }
     private val lyricsExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "tv-lyrics-job").apply { isDaemon = true } }
+    private val devices = DeviceStore(File(app.filesDir, "pair/devices.json"))
+    private lateinit var hub: PairingHub
+    private val nsd = NsdAnnouncer(app)
+    private var stemWanted = StemMode.BOTH   // lo que eligió el usuario (se mantiene entre canciones que tengan la parte)
+    private var stemActive = StemMode.BOTH   // lo que suena ahora
+    private var curStems = false             // la canción actual tiene voz y música separadas
+    private var playingStem = false          // lo que suena es un archivo de parte separada
+    private var pairingUi = false          // la pantalla "Emparejar" está abierta
+    private var pairTickPosted = false
+    private val thumbs = ThumbCache(if (lowRam) 4 * 1024 * 1024 else 6 * 1024 * 1024)
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-disk").apply { isDaemon = true } }
     private val dlExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-download").apply { isDaemon = true } } // una descarga a la vez
     private val tokens = ConcurrentHashMap<String, SavedStore.CancelToken>()
@@ -49,6 +68,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var storageLimitMb = 0    // 0 = automático
     private val savedStore = SavedStore(File(app.filesDir, "saved"), MIN_FREE_BYTES) { extra -> usedTotal() + extra <= limitBytes() }
     private val store = LyricsStore(File(app.filesDir, "lyrics"), savedStore)
+    private val stemRx = StemReceiver(savedStore, { id, _, both -> onMain { onStemStored(id, both) } })
     private val clientId: String
 
     // ---------- flujos que ve la interfaz ----------
@@ -83,6 +103,8 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var gen = 0               // sube con cada canción nueva: respuestas con otro número se descartan
     private var cands: List<YoutubeSource.Candidate> = emptyList()
     private var candIdx = 0
+    private var resolveRetried = false  // ya se reintentó en silencio la lectura de YouTube de esta canción
+    private var warmed = false            // ya se calentó YouTube en este arranque
     private var reResolved = false    // ya se volvió a pedir la lista de formatos a YouTube para esta canción
     private var failStreak = 0        // canciones seguidas que fallaron
     private var startMs = 0L          // desde dónde empezar al cargar (y posición mostrada mientras no hay audio)
@@ -119,6 +141,31 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         publish()
     }
 
+    /** Trae el estado de emparejado del servidor (hilo de disco) y lo publica (hilo principal). */
+    private fun syncPairing() {
+        ioExec.execute {
+            try {
+                val snap = hub.snapshot()
+                main.post {
+                    _pairing.value = snap
+                    publish() // cambió cuántos celulares hay: el reloj de 500 ms puede tener que arrancar o parar
+                    if ((pairingUi || snap.lockedForSec > 0) && !pairTickPosted) {
+                        pairTickPosted = true
+                        main.postDelayed(pairTick, 1_000L)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude leer el emparejado", e)
+            }
+        }
+    }
+
+    private val pairTick = Runnable {
+        pairTickPosted = false
+        ioExec.execute { try { hub.tick() } catch (_: Exception) {} }
+        syncPairing()
+    }
+
     private val idleRelease = Runnable {
         idlePosted = false
         if (!uiVisible && !wantPlay) releasePlayer()
@@ -133,6 +180,27 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             prefs.edit().putString("client_id", cid).apply()
         }
         clientId = cid
+        val tvName = "MusicTV-" + cid.replace("-", "").take(4).lowercase()
+        hub = PairingHub(
+            store = devices, core = this, tvName = tvName,
+            lyrics = { id, f, t -> onPhoneLyrics(id, f, t) },
+            onChange = { syncPairing() },
+            onEvent = { _events.tryEmit(it) },
+            stems = stemRx
+        )
+        // Un ratito después de abrir, se "calienta" YouTube en segundo plano para que la primera canción no salga con error
+        main.postDelayed({
+            if (!warmed) {
+                warmed = true
+                net.execute { YoutubeSource.warmUp() }
+            }
+        }, WARM_UP_DELAY_MS)
+        // El servidor queda abierto mientras la app viva (así los celulares ya emparejados reconectan solos)
+        ioExec.execute {
+            val e = hub.start()
+            if (e == null) nsd.register(tvName, hub.port())
+            syncPairing()
+        }
         val lim = prefs.getInt("storage_mb", 0)
         storageLimitMb = if (lim in STORAGE_OPTIONS) lim else 0
         try {
@@ -325,8 +393,46 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     }
 
     override fun setStem(mode: StemMode) = onMain {
-        // Paso 4: las partes llegan del celular. Mientras tanto solo existe la canción completa.
-        if (mode != StemMode.BOTH) emitError(Err.NOT_FOUND, "Todavía no hay partes separadas para esta canción.")
+        val t = cur()
+        if (t == null) { // sin canción: solo queda anotado para la próxima que tenga partes
+            stemWanted = mode
+            publish()
+            return@onMain
+        }
+        if (mode != StemMode.BOTH && !hasStem(t.id, mode)) {
+            emitError(Err.NOT_FOUND, "Esa canción no tiene la parte separada que pediste.")
+            return@onMain
+        }
+        stemWanted = mode
+        if (mode == stemActive) {
+            publish()
+            return@onMain
+        }
+        // Se cambia de archivo en el mismo punto de la canción y sin tocar play/pausa
+        val tv = TvPlayer.peek()
+        val pos = if (loaded && tv != null) tv.positionMs() else startMs
+        startCurrent(pos, keepStreak = true, switching = true)
+    }
+
+    private fun hasStem(id: String, mode: StemMode): Boolean {
+        val part = if (mode == StemMode.VOICE) "voice" else if (mode == StemMode.MUSIC) "music" else return true
+        val f = savedStore.stemFile(id, part)
+        return f.isFile && f.length() > 0L
+    }
+
+    private fun refreshStems() {
+        val t = cur()
+        curStems = t != null && hasStem(t.id, StemMode.VOICE) && hasStem(t.id, StemMode.MUSIC)
+    }
+
+    /** Terminó de llegar una parte separada desde el celular. */
+    private fun onStemStored(id: String, both: Boolean) {
+        if (cur()?.id == id) {
+            refreshStems()
+            publish()
+        }
+        if (both) _events.tryEmit(CoreEvent.StemsReceived(id))
+        refreshSaved()
     }
 
     // ===================== guardadas (paso 3) =====================
@@ -441,7 +547,10 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         if (!ID_RE.matches(id)) return@onMain badId()
         tokens.remove(id)?.cancel()
         _downloads.value = _downloads.value - id
-        ioExec.execute { savedStore.delete(id) }
+        ioExec.execute {
+            savedStore.delete(id)
+            main.post { if (cur()?.id == id) { refreshStems(); publish() } }
+        }
         refreshSaved() // corre después del borrado (mismo hilo de disco)
     }
 
@@ -455,23 +564,53 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
 
     // ===================== emparejado (paso 4: todavía no) =====================
 
-    override fun startPairing() = onMain { notReady("Emparejar con el celular") }
-    override fun stopPairing() {}
-    override fun revokeDevice(id: String) {}
-    override fun revokeAll() {}
-    override fun unlockPairing() {}
+    override fun startPairing() = onMain {
+        pairingUi = true
+        ioExec.execute {
+            val e = hub.start() // por si al arrancar no había red o se cerró
+            if (e == null) nsd.register(hub.tvNameForNsd(), hub.port())
+            hub.startPairing() // avisa por onChange
+        }
+    }
+
+    override fun stopPairing() = onMain {
+        pairingUi = false
+        ioExec.execute { hub.stopPairing() }
+    }
+
+    override fun revokeDevice(id: String) = onMain { ioExec.execute { hub.revoke(id) } }
+    override fun revokeAll() = onMain { ioExec.execute { hub.revokeAll() } }
+    override fun unlockPairing() = onMain { ioExec.execute { hub.unlock() } }
 
     // ===================== búsqueda en YouTube =====================
 
     override suspend fun search(query: String): List<Track> = withContext(Dispatchers.IO) {
         val q = query.trim().take(200)
         if (q.isEmpty()) return@withContext emptyList<Track>()
-        try {
-            YoutubeSource.search(q, 20).map { toApi(it) }
-        } catch (e: YoutubeSource.YtException) {
-            throw toCore(e)
+        // Como Metrolist: primero las canciones de YouTube Music (con portada), después los videos normales.
+        // Las dos búsquedas van a la vez; si una falla se muestra la otra; si fallan las dos, se avisa el error.
+        coroutineScope {
+            val songs = async { runCatching { YoutubeSource.searchSongs(q, MAX_SONGS) } }
+            val videos = async { runCatching { YoutubeSource.search(q, MAX_VIDEOS) } }
+            val s = songs.await()
+            val v = videos.await()
+            val sl = s.getOrNull()
+            val vl = v.getOrNull()
+            if ((sl == null && vl == null) || ((sl.isNullOrEmpty()) && (vl.isNullOrEmpty()) && (sl == null || vl == null))) {
+                // nada que mostrar y alguna de las dos falló: es un error de verdad, no "sin resultados"
+                val e = v.exceptionOrNull() ?: s.exceptionOrNull()
+                if (e is CancellationException) throw e
+                throw if (e is YoutubeSource.YtException) toCore(e) else CoreException(Err.YT_FAILED, "No pude buscar en YouTube.")
+            }
+            val out = ArrayList<Track>()
+            val seen = HashSet<String>()
+            for (t in sl ?: emptyList()) if (seen.add(t.id)) out.add(toApi(t, song = true))
+            for (t in vl ?: emptyList()) if (seen.add(t.id)) out.add(toApi(t))
+            out
         }
     }
+
+    override suspend fun cover(url: String, sizePx: Int): android.graphics.Bitmap? = thumbs.get(url, sizePx)
 
     override suspend fun related(track: Track): List<Track> = withContext(Dispatchers.IO) {
         if (!ID_RE.matches(track.id)) throw CoreException(Err.BAD_ID, "Id de video inválido.")
@@ -486,6 +625,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
 
     override fun releaseUi() = onMain {
         uiVisible = false
+        thumbs.clear() // pantalla oculta: se devuelven los ~6 MB de portadas
         publish() // apaga el reloj de 500 ms y, si no suena nada, programa soltar el reproductor
     }
 
@@ -504,6 +644,8 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         wantPlay = false
         resolving = false
         relating = false
+        pairingUi = false
+        ioExec.execute { hub.stop(); nsd.unregister() }
         releasePlayer()
         publish()
     }
@@ -517,7 +659,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
      * `keepStreak` = es un salto automático tras un fallo: se sigue contando los fallos seguidos; si no, es algo
      * que pidió el usuario (o terminó bien la anterior) y la cuenta empieza de cero.
      */
-    private fun startCurrent(from: Long, keepStreak: Boolean = false) {
+    private fun startCurrent(from: Long, keepStreak: Boolean = false, switching: Boolean = false) {
         val t = cur() ?: return
         if (!keepStreak) failStreak = 0
         gen++
@@ -526,18 +668,31 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         resolving = true
         loaded = false
         relating = false
-        wantPlay = true
+        if (!switching) wantPlay = true
         cands = emptyList()
         candIdx = 0
         reResolved = false
+        resolveRetried = false
         startMs = from
         playingLocal = false
+        playingStem = false
+        stemActive = StemMode.BOTH
         TvPlayer.peek()?.stopAndClear() // silencia la anterior de una vez
-        loadLyrics(t)
-        publishQueue()
+        if (!switching) {
+            loadLyrics(t)
+            publishQueue()
+        }
+        refreshStems()
+        // Si el usuario eligió "solo voz" / "solo música" y esta canción tiene esa parte, suena esa
+        if (stemWanted != StemMode.BOTH && hasStem(t.id, stemWanted)) {
+            stemActive = stemWanted
+            val part = if (stemWanted == StemMode.VOICE) "voice" else "music"
+            loadFileSource(savedStore.stemFile(t.id, part), t, from, stem = true)
+            return
+        }
         // Si está guardada en la tele se toca desde el archivo, sin internet
         if (savedStore.get(t.id) != null) {
-            loadLocal(t, from)
+            loadFileSource(savedStore.audioFile(t.id), t, from, stem = false)
             return
         }
         publish()
@@ -549,12 +704,13 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         resolve(t.id, g)
     }
 
-    private fun loadLocal(t: Track, posMs: Long) {
+    private fun loadFileSource(file: File, t: Track, posMs: Long, stem: Boolean) {
         val tv = ensurePlayer()
         ensureService()
         startMs = posMs
-        tv.loadFile(savedStore.audioFile(t.id), t.title, t.artist, posMs, wantPlay)
+        tv.loadFile(file, t.title, t.artist, posMs, wantPlay)
         playingLocal = true
+        playingStem = stem
         resolving = false
         loaded = true
         publish()
@@ -580,6 +736,17 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     }
 
     private fun onResolved(p: YoutubeSource.Playable) {
+        // Si el celular mandó solo el id (sin título), se completa con lo que dice YouTube
+        val c0 = cur()
+        if (c0 != null && c0.id == p.track.id && (c0.title.isBlank() || c0.artist.isBlank() || c0.durationSec <= 0)) {
+            items[index] = c0.copy(
+                title = c0.title.ifBlank { p.track.title },
+                artist = c0.artist.ifBlank { p.track.artist },
+                durationSec = if (c0.durationSec > 0) c0.durationSec else p.track.durationSec.toInt(),
+                thumbnailUrl = c0.thumbnailUrl ?: p.track.thumbnailUrl.ifBlank { null }
+            )
+            publishQueue()
+        }
         cands = p.candidates
         candIdx = 0
         loadCandidate(startMs)
@@ -588,6 +755,19 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private fun onResolveFailed(e: Throwable) {
         val ye = e as? YoutubeSource.YtException
         Log.w(TAG, "No pude leer YouTube: ${ye?.code} ${e.javaClass.simpleName}")
+        // La primera lectura tras abrir la app suele fallar por lenta (conexiones frías, reproductor de YouTube sin bajar):
+        // se reintenta UNA vez en silencio (sigue "cargando") antes de molestar con un error. Lo que no se arregla
+        // esperando (verificación, video no disponible, sin audio) no se reintenta.
+        val code = ye?.code
+        if (!resolveRetried && code != "YT_BLOCKED" && code != "YT_UNAVAILABLE" && code != "YT_NO_AUDIO") {
+            val t = cur()
+            if (t != null && resolving) {
+                resolveRetried = true
+                val g = gen
+                main.postDelayed({ if (g == gen && resolving) resolve(t.id, g) }, RESOLVE_RETRY_MS)
+                return
+            }
+        }
         when (ye?.code) {
             "YT_NETWORK" -> failCurrent(Err.NO_NETWORK, ye?.message ?: "No hay conexión.", skip = false)
             // Si YouTube pide verificación, la siguiente canción tampoco va a funcionar: no se salta
@@ -614,6 +794,14 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         val tv = TvPlayer.peek()
         val pos = tv?.positionMs() ?: 0L
         val g = gen
+        if (playingStem) {
+            // La parte separada no se puede leer: se vuelve a la canción completa desde donde iba
+            playingStem = false
+            stemWanted = StemMode.BOTH
+            emitError(Err.PLAYBACK_FAILED, "No pude reproducir esa parte separada. Sigo con la canción completa.")
+            startCurrent(pos, keepStreak = true, switching = true)
+            return
+        }
         if (playingLocal) {
             playingLocal = false
             val t = cur()
@@ -658,6 +846,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         resolving = false
         loaded = false
         playingLocal = false
+        playingStem = false
         TvPlayer.peek()?.stopAndClear()
         failStreak++
         emitError(code, message)
@@ -819,17 +1008,59 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         if (!ID_RE.matches(id)) return null
         val r = LyricsSource.fromPhone(format, text) ?: return null
         if (!store.putPhone(id, r)) return null
-        onMain {
-            if (cur()?.id == id) {
-                lyricsGen++ // descarta lo que traiga la búsqueda en curso
-                lyricsJob?.cancel(true)
-                _lyrics.value = LyricsStore.toState(id, r)
-            }
-            _events.tryEmit(CoreEvent.LyricsReceived(id))
-            ioExec.execute { if (savedStore.get(id) != null) store.putSaved(id, r) }
-            refreshSaved()
-        }
+        onMain { applyChosenLyrics(id, r, announce = true) }
         return r.level
+    }
+
+    /** La letra `r` (del celular o elegida en la tele) pasa a ser LA letra de `id`; ya está guardada como "del celular". */
+    private fun applyChosenLyrics(id: String, r: LyricsSource.Result, announce: Boolean) {
+        if (cur()?.id == id) {
+            lyricsGen++ // descarta lo que traiga la búsqueda en curso
+            lyricsJob?.cancel(true)
+            _lyrics.value = LyricsStore.toState(id, r)
+        }
+        if (announce) _events.tryEmit(CoreEvent.LyricsReceived(id))
+        ioExec.execute { if (savedStore.get(id) != null) store.putSaved(id, r) }
+        refreshSaved()
+    }
+
+    // ---------- elegir la letra a mano ----------
+    private val optLock = Any()
+    private var optTrackId: String? = null
+    private var optResults: Map<String, LyricsSource.Result> = emptyMap()
+
+    override suspend fun lyricsOptions(track: Track): List<LyricsOption> {
+        if (!ID_RE.matches(track.id)) throw CoreException(Err.BAD_ID, "Id de canción inválido.")
+        val q = LyricsSource.Query(
+            TitleClean.title(track.title, track.artist), track.artist, "", track.durationSec.toDouble(), track.id, clientId
+        )
+        val found = runInterruptible(Dispatchers.IO) { LyricsSource.options(q) }
+        val map = LinkedHashMap<String, LyricsSource.Result>()
+        for (r in found) {
+            var key = LyricsSource.sourceKey(r.source)
+            if (key.isEmpty() || map.containsKey(key)) key += "_" + map.size
+            map[key] = r
+        }
+        synchronized(optLock) {
+            optTrackId = track.id
+            optResults = map
+        }
+        return map.map { (k, r) -> LyricsOption(k, r.source, r.provider, r.level) }
+    }
+
+    override fun chooseLyrics(trackId: String, optionId: String) = onMain {
+        if (!ID_RE.matches(trackId)) return@onMain badId()
+        val r = synchronized(optLock) { if (optTrackId == trackId) optResults[optionId] else null }
+        if (r == null) {
+            return@onMain emitError(Err.NOT_FOUND, "Esa letra ya no está en la lista. Vuelve a pedir las opciones.")
+        }
+        ioExec.execute {
+            val ok = try { store.putPhone(trackId, r) } catch (e: Exception) { false }
+            main.post {
+                if (ok) applyChosenLyrics(trackId, r, announce = false)
+                else emitError(Err.LYRICS_BAD, "No pude guardar esa letra.")
+            }
+        }
     }
 
     // ---------- reproductor y servicio ----------
@@ -880,7 +1111,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         val posSec = if (tv != null) tv.positionMs() / 1000.0 else startMs / 1000.0
         val durFromPlayer = if (tv != null) tv.durationMs() / 1000.0 else 0.0
         val dur = if (durFromPlayer > 0.0) durFromPlayer else (t?.durationSec?.toDouble() ?: 0.0)
-        _state.value = PlayerState(
+        val st = PlayerState(
             track = t,
             playing = t != null && wantPlay,
             buffering = t != null && (resolving || (tv?.isBuffering == true)),
@@ -888,24 +1119,28 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             updatedAtMs = System.currentTimeMillis(),
             durationSec = dur,
             volume = volume,
-            stem = StemMode.BOTH,
-            stemsAvailable = false,
+            stem = if (t == null) StemMode.BOTH else stemActive,
+            stemsAvailable = t != null && curStems,
             queueIndex = index,
             queueSize = items.size,
             autoplay = autoplay,
             error = error
         )
+        _state.value = st
+        hub.publishState(st)
         syncTick()
         syncIdle()
     }
 
     private fun publishQueue() {
-        _queue.value = QueueState(items.toList(), index)
+        val q = QueueState(items.toList(), index)
+        _queue.value = q
+        hub.publishQueue(q)
     }
 
     /** Reloj de 500 ms: solo con la pantalla a la vista y sonando. */
     private fun syncTick() {
-        val need = uiVisible && wantPlay && loaded
+        val need = (uiVisible || hub.clientCount() > 0) && wantPlay && loaded
         if (need && !tickPosted) {
             tickPosted = true
             main.postDelayed(tick, TICK_MS)
@@ -989,15 +1224,17 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
 
     private fun emitError(code: String, message: String) {
         _events.tryEmit(CoreEvent.Error(code, message))
+        hub.broadcastError(code, message) // los celulares conectados también se enteran
     }
 
-    private fun toApi(t: YoutubeSource.Track) = Track(
+    private fun toApi(t: YoutubeSource.Track, song: Boolean = false) = Track(
         source = "youtube",
         id = t.id,
         title = t.title,
         artist = t.artist,
         durationSec = t.durationSec.toInt(),
-        thumbnailUrl = t.thumbnailUrl.ifBlank { null }
+        thumbnailUrl = t.thumbnailUrl.ifBlank { null },
+        isSong = song
     )
 
     private fun toCore(e: YoutubeSource.YtException): CoreException =
@@ -1011,6 +1248,10 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         const val TICK_MS = 500L
         const val IDLE_RELEASE_MS = 60_000L
         const val MB = 1_048_576L
+        const val MAX_SONGS = 12
+        const val RESOLVE_RETRY_MS = 700L
+        const val WARM_UP_DELAY_MS = 1500L
+        const val MAX_VIDEOS = 15
         const val MIN_FREE_BYTES = 600L * MB      // la tele nunca debe quedar con menos libre que esto
         val STORAGE_OPTIONS = intArrayOf(128, 256, 512, 1024)
         val ID_RE = Regex("^[A-Za-z0-9_-]{11}$")

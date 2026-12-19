@@ -14,6 +14,8 @@ object Err {
     const val UNSUPPORTED_VERSION = "UNSUPPORTED_VERSION"
     const val NO_NETWORK = "NO_NETWORK"
     const val PORT_BUSY = "PORT_BUSY"
+    /** Ya hay 2 celulares conectados a la vez (v0.10). */
+    const val TOO_MANY_CLIENTS = "TOO_MANY_CLIENTS"
 
     // mensajes
     const val BAD_MESSAGE = "BAD_MESSAGE"

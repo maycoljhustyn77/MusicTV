@@ -250,6 +250,38 @@ object LyricsSource {
         }
     }
 
+    /** Todas las fuentes, para `options` (el orden aquí solo decide el desempate final). */
+    private val ALL_SOURCES = listOf(BETTER, QQ, UNISON, LIRIQO, LYRICSPLUS, LRCLIB, KUGOU, YOUTUBE)
+
+    /**
+     * Consulta TODAS las fuentes a la vez (sin la lógica de "gana la primera") y devuelve solo las que traen letra:
+     * palabra por palabra primero, luego línea, luego sin tiempos; dentro de cada nivel, por la prioridad normal.
+     * Espera como mucho `PHASE_MS` por todas juntas. Si se interrumpe el hilo, suelta las peticiones y devuelve vacío.
+     */
+    fun options(q: Query): List<Result> {
+        val futures = ALL_SOURCES.map { name -> name to submit { runSource(name, q) } }
+        val endAt = System.currentTimeMillis() + PHASE_MS
+        val out = ArrayList<Result>()
+        try {
+            for ((_, f) in futures) {
+                val r = await(f, endAt) ?: continue
+                if (rank(r.level) > 0 && (r.lines.isNotEmpty() || r.plain.isNotBlank())) out.add(r)
+            }
+        } catch (e: InterruptedException) {
+            for ((_, f) in futures) f.cancel(true)
+            Thread.currentThread().interrupt()
+            return emptyList()
+        }
+        for ((_, f) in futures) f.cancel(true) // las que tardaron de más
+        return out.sortedWith(
+            compareByDescending<Result> { rank(it.level) }
+                .thenBy { r -> order(r.level).indexOf(r.source).let { if (it < 0) 99 else it } }
+        )
+    }
+
+    /** Identificador estable y sin símbolos de una fuente ("QQ Music" -> "qqmusic"). */
+    fun sourceKey(source: String): String = source.lowercase().replace(Regex("[^a-z0-9]"), "")
+
     private fun runSource(name: String, q: Query): Result? {
         val t = q.title.trim()
         val a = q.artist.trim()

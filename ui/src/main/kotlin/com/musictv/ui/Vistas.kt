@@ -81,74 +81,101 @@ class RelojLetra {
     }
 }
 
-/** Letra a la izquierda. Tamaño FIJO: las líneas largas bajan de renglón, no se achican. Nada se crea en onDraw. */
+/** Letra: varias líneas. Cada cantante a su lado (v1 izquierda, v2 derecha, sin cantante al centro), los coros más chicos y
+ *  pintados, y si dos líneas suenan a la vez se ven las dos. Sin tiempos: la mueves tú. Nada se crea en onDraw. */
 class Letra(c: Context, private val posicion: () -> Double, private val duracion: () -> Double, private val sonando: () -> Boolean) : View(c) {
+    private class Bloque(val idx: Int, val tam: Float, val activo: Boolean, val lado: Int, val bg: Boolean, val color: Int) {
+        var filas: List<String> = emptyList()
+        var ini = IntArray(0); var anchos = FloatArray(0); var anchoFila = FloatArray(0)
+        var nFilas = 1; var top = 0f
+    }
     var datos = LyricsState()
-        set(v) { field = v; plano = v.plain.lines().filter { it.isNotBlank() }; ags = v.lines.mapNotNull { it.agent }.distinct(); clave = -2; idx = -1; invalidate() }
+        set(v) { field = v; preparaDatos(v); clave = -2L; idx = -1; scroll = 0; hint() }
     var modoColor = 0
         set(v) { field = v; hint() }
     var ajuste = 0.0
         set(v) { field = v; hint() }
     var alGuardar: (Int, Double) -> Unit = { _, _ -> }
-    private var plano: List<String> = emptyList()
-    private var ags: List<String> = emptyList()
-    private val alt = intArrayOf(0xFF2DE2E6.toInt(), 0xFFFF4D9D.toInt(), 0xFF3CFF8A.toInt())
-    private fun agIdx(a: String?) = if (a == null || ags.size < 2) 0 else ags.indexOf(a)
+    var verHint = true   // false cuando la pantalla ya trae sus propios botones de sincronía
+    fun ajustar(d: Double) { ajuste = Math.round((ajuste + d).coerceIn(-3.0, 3.0) * 10) / 10.0; alGuardar(modoColor, ajuste) }
+    private var fin = DoubleArray(0)
+    private var plainTexto: List<String> = emptyList()
     private val dens = resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.LEFT }
     private val fondo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(0xD9, 0x10, 0x0C, 0x30) }
     private val linea = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * dens; color = Color.parseColor("#3A2F8F") }
     private val foco = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3 * dens; color = Color.parseColor("#F2A6D8") }
+    private val barra = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#8A82B8") }
     private val colHint = Color.parseColor("#D9D2FF")
+    private val colPrev = Color.parseColor("#5F5798"); private val colNext = Color.parseColor("#8A82B8")
+    private val colBg = Color.parseColor("#C9C2F2")
     private val marco = RectF()
-    private val colores = intArrayOf(Color.parseColor("#4B4380"), Color.parseColor("#6D65A0"), 0, Color.parseColor("#8A82B8"), Color.parseColor("#6D65A0"), Color.parseColor("#4B4380"))
-    private val factor = floatArrayOf(.6f, .66f, 1f, .66f, .6f, .55f)
-    private val tx = Array(6) { "" }
-    private var fil: Array<List<String>> = Array(6) { emptyList() }
-    private val tam = FloatArray(6)
-    private val yTop = FloatArray(6)
-    private var clave = -2; private var idx = -1
-    private var anchos = FloatArray(0); private var ini = IntArray(0)
+    private val bloques = ArrayList<Bloque>()
+    private val act = IntArray(3); private val tmp = IntArray(3); private var nAct = 0
+    private var clave = -2L; private var idx = -1; private var rapido = false
     private var g = 0f; private var margen = 0f
     private var ultimaHuella = 0; private var ultimoDibujo = 0L
     private var hint = ""
     private val hsv = FloatArray(3)
     private val nombres = arrayOf("Amarillo", "Violeta y cian", "Rosa y ámbar", "Verde a magenta", "Arcoíris")
+    private val alt = intArrayOf(0xFF2DE2E6.toInt(), 0xFFFF4D9D.toInt(), 0xFF3CFF8A.toInt())
     private val paletas = arrayOf(
         intArrayOf(0xFFFFD54A.toInt()), intArrayOf(0xFF7C5CFF.toInt(), 0xFF2DE2E6.toInt()),
         intArrayOf(0xFFFF4D9D.toInt(), 0xFFFFB454.toInt()),
         intArrayOf(0xFF3CFF3C.toInt(), 0xFF2DE2E6.toInt(), 0xFF8A4DFF.toInt(), 0xFFFF4DDC.toInt()), intArrayOf(0))
+    // letra sin tiempos
+    private var plainFilas = ArrayList<String>(); private var scroll = 0; private var visFilas = 8
     private val tick = Runnable {
         val ahora = SystemClock.uptimeMillis(); val h = huella()
-        val cada = if (ini.isNotEmpty()) 33L else 1000L
-        if (h != ultimaHuella || ahora - ultimoDibujo >= cada) invalidate()   // dibuja si cambió ≥1 px o pasó el tiempo
+        if (h != ultimaHuella || ahora - ultimoDibujo >= (if (rapido) 33L else 1000L)) invalidate()
         else if (sonando()) postOnAnimation(tickRef)
     }
     private val tickRef: Runnable get() = tick
     init { isFocusable = true }
 
-    fun despertar() { if (sonando()) { removeCallbacks(tick); postOnAnimation(tick) } }
+    fun despertar() { if (sonando() && datos.level != "plain") { removeCallbacks(tick); postOnAnimation(tick) } }
     override fun onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow() }
-    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { clave = -2 }
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { clave = -2L }
     override fun onFocusChanged(gained: Boolean, dir: Int, r: Rect?) { super.onFocusChanged(gained, dir, r); hint(); invalidate() }
     private fun hint() {
-        val s = "%+.1f s".format(ajuste)
-        hint = if (isFocused) "OK: color (${nombres[modoColor]}) · ◀ ▶: sincronía $s" else if (ajuste != 0.0) "Sincronía $s" else ""
+        hint = if (datos.level == "plain") { if (isFocused) "▲ ▼ mover la letra · Atrás: salir" else "" }
+        else if (isFocused) "OK: color (${nombres[modoColor]}) · ◀ ▶: sincronía %+.1f s".format(ajuste)
+        else if (ajuste != 0.0) "Sincronía %+.1f s".format(ajuste) else ""
         invalidate()
     }
     override fun onKeyDown(k: Int, e: KeyEvent): Boolean {
-        when (k) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                ajuste = Math.round((ajuste + if (k == KeyEvent.KEYCODE_DPAD_LEFT) -.1 else .1).coerceIn(-3.0, 3.0) * 10) / 10.0
-                alGuardar(modoColor, ajuste); return true
+        if (datos.level == "plain") {
+            val paso = if (e.repeatCount > 4) 3 else 1
+            when (k) {
+                KeyEvent.KEYCODE_DPAD_UP -> { if (scroll == 0) return super.onKeyDown(k, e); scroll = maxOf(0, scroll - paso); invalidate(); return true }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { scroll = minOf(maxOf(0, plainFilas.size - visFilas + 2), scroll + paso); invalidate(); return true }
             }
+            return super.onKeyDown(k, e)
+        }
+        when (k) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> { ajustar(if (k == KeyEvent.KEYCODE_DPAD_LEFT) -.1 else .1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { modoColor = (modoColor + 1) % 5; alGuardar(modoColor, ajuste); return true }
         }
         return super.onKeyDown(k, e)
     }
 
+    /** 0 izquierda (v1, M), 2 derecha (v2, F), 1 centro (sin cantante, dueto, grupo). */
+    private fun lado(a: String?): Int {
+        if (a == null) return 1
+        val u = a.uppercase(); val n = u.filter { it.isDigit() }.toIntOrNull()
+        return when { u == "M" -> 0; u == "F" -> 2; n == 1 -> 0; n == 2 -> 2; else -> 1 }
+    }
+    private fun preparaDatos(v: LyricsState) {
+        val l = v.lines
+        fin = DoubleArray(l.size) { i ->
+            val w = l[i].words
+            if (!w.isNullOrEmpty()) w.maxOf { it.t + it.d }
+            else { var j = i + 1; while (j < l.size && (l[j].bg || l[j].t <= l[i].t)) j++; if (j < l.size) l[j].t else l[i].t + 4.0 }
+        }
+        plainTexto = v.plain.lines()
+    }
     private fun colorPalabra(k: Int, n: Int, t: Double, ag: Int = 0): Int {
-        if (ag > 0) return alt[(ag - 1) % 3]   // dúo: cada cantante, su color
+        if (ag > 0) return alt[(ag - 1) % 3]   // la voz 2 (derecha) con su propio color
         if (modoColor == 4) { hsv[0] = ((t * 40 + k * 28) % 360).toFloat(); hsv[1] = .65f; hsv[2] = 1f; return Color.HSVToColor(hsv) }
         val s = paletas[modoColor]; if (s.size == 1) return s[0]
         val f = (k + .5f) / n * (s.size - 1); val a = f.toInt().coerceAtMost(s.size - 2); val u = f - a
@@ -156,25 +183,33 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         return Color.rgb(((x shr 16 and 255) + ((y shr 16 and 255) - (x shr 16 and 255)) * u).toInt(),
             ((x shr 8 and 255) + ((y shr 8 and 255) - (x shr 8 and 255)) * u).toInt(), ((x and 255) + ((y and 255) - (x and 255)) * u).toInt())
     }
-    private fun lineaActual(t: Double): Int {
-        val l = datos.lines; var i = idx
-        if (i < 0 || i >= l.size || t < l[i].t - 0.25 || (i + 1 < l.size && t >= l[i + 1].t)) i = l.indexOfLast { it.t <= t && !it.bg }   // los coros (bg) no son la línea actual
-        idx = i; return i
+    /** Líneas que suenan ahora (hasta 3, las dos se ven si una empieza antes de que acabe la otra). Devuelve la "clave" del grupo. */
+    private fun grupo(t: Double): Long {
+        val l = datos.lines; val n = l.size
+        var i = idx
+        if (i < 0 || i >= n || t < l[i].t - 0.25 || (i + 1 < n && t >= l[i + 1].t)) i = l.indexOfLast { it.t <= t }
+        idx = i
+        var cnt = 0
+        if (i >= 0) { var j = i; while (j >= 0 && j >= i - 4 && cnt < 3) { if (t < fin[j]) { tmp[cnt] = j; cnt++ }; j-- } }
+        if (cnt == 0 && i >= 0) { tmp[0] = i; cnt = 1 }
+        nAct = cnt; var c = 0L
+        for (k in 0 until cnt) { act[k] = tmp[cnt - 1 - k]; c = c * 4096 + (act[k] + 1) }
+        return c
     }
-    /** Sin tiempos: la letra baja repartida con la canción (sin moverse en los primeros ~8 s ni en los últimos ~15 s). */
-    private fun lineaPlano(t: Double): Int {
-        val n = plano.size; val d = duracion(); if (n <= 1 || d <= 0) return 0
-        val a = minOf(8.0, d * .1); val b = minOf(15.0, d * .1)
-        return (((t - a) / maxOf(d - a - b, 1.0)).coerceIn(0.0, 1.0) * (n - 1)).toInt()
+    private fun progreso(b: Bloque, t: Double): Float {
+        val w = datos.lines[b.idx].words ?: return 0f
+        var px = 0f
+        for (k in w.indices) { val u = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat(); px += b.anchos[k] * u; if (u < 1f) break }
+        return px
     }
     private fun huella(): Int {
+        if (datos.level == "plain") return 0
+        val c = grupo(posicion() + ajuste)
+        var h = (c % 1000003L).toInt()
+        if (c != clave) return h
         val t = posicion() + ajuste
-        val i = if (datos.level == "plain") lineaPlano(t) else lineaActual(t)
-        if (i != clave || ini.isEmpty()) return i * 10000
-        val w = datos.lines[i].words ?: return i * 10000
-        var px = 0f
-        for (k in w.indices) { val u = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat(); px += anchos[k] * u; if (u < 1f) break }
-        return i * 10000 + px.toInt()
+        for (i in 0 until bloques.size) { val b = bloques[i]; if (b.activo && b.anchos.isNotEmpty()) h += progreso(b, t).toInt() }
+        return h
     }
 
     private fun partir(s: String, t: Float, max: Int): List<String> {
@@ -189,69 +224,110 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         if (res.size > max) { val r = ArrayList(res.subList(0, max)); r[max - 1] = r[max - 1] + "…"; return r }
         return res
     }
-
-    private fun preparar(i: Int, modoPlano: Boolean) {
-        clave = i; g = height * .072f; margen = width * .05f
-        val l = datos.lines
-        for (k in 0..5) { val j = i - 2 + k; tx[k] = if (modoPlano) plano.getOrElse(j) { "" } else (l.getOrNull(j)?.text ?: "") }
-        val w = if (modoPlano) null else l.getOrNull(i)?.words
-        val porPalabra = datos.level == "word" && w != null
-        for (k in 0..5) { tam[k] = g * factor[k]; fil[k] = if (k == 2 && porPalabra) emptyList() else partir(tx[k], tam[k], if (k == 2) 4 else 2) }
-        var filasAct = maxOf(1, fil[2].size)
-        if (porPalabra) {
-            p.textSize = g
-            anchos = FloatArray(w!!.size) { p.measureText(w[it].text) }
-            val starts = ArrayList<Int>(); starts.add(0)
-            var x = 0f; val ok = width - 2 * margen
-            for (k in w.indices) { if (x + anchos[k] > ok && x > 0) { starts.add(k); x = 0f }; x += anchos[k] }
-            starts.add(w.size); ini = starts.toIntArray(); filasAct = ini.size - 1
-        } else ini = IntArray(0)
-        val yc = height * .34f; yTop[2] = yc
-        var y = yc - g * .5f
-        for (k in 1 downTo 0) { y -= fil[k].size * tam[k] * 1.2f; yTop[k] = y; y -= g * .25f }
-        y = yc + filasAct * g * 1.2f + g * .45f
-        for (k in 3..5) { yTop[k] = y; y += fil[k].size * tam[k] * 1.2f + g * .25f }
-    }
-
-    private fun filas(c: Canvas, k: Int) {
-        val f = fil[k]; if (f.isEmpty()) return
-        p.textSize = tam[k]
-        for (r in f.indices) { val y = yTop[k] + tam[k] * (.95f + r * 1.2f); if (y > -tam[k] && y < height + tam[k]) c.drawText(f[r], margen, y, p) }
-    }
-
-    override fun onDraw(c: Canvas) {
-        marco.set(1f, 1f, width - 1f, height - 1f)
-        c.drawRoundRect(marco, 14 * dens, 14 * dens, fondo); c.drawRoundRect(marco, 14 * dens, 14 * dens, if (isFocused) foco else linea)
-        val t = posicion() + ajuste; val d = datos
-        c.save(); c.clipRect(4 * dens, 4 * dens, width - 4 * dens, height - 4 * dens)
-        if (d.level == "loading" || d.level == "none" || (d.level != "plain" && d.lines.isEmpty())) {
-            p.textSize = height * .06f; p.color = Color.LTGRAY
-            c.drawText(if (d.level == "loading") "Buscando letra…" else "Sin letra", width * .05f, height * .5f, p)
+    private fun crear(j: Int, activo: Boolean, tam0: Float, color: Int): Bloque {
+        val ln = datos.lines[j]
+        val b = Bloque(j, if (ln.bg) tam0 * .78f else tam0, activo, lado(ln.agent), ln.bg, color)
+        val w = ln.words
+        if (activo && datos.level == "word" && !w.isNullOrEmpty()) {
+            p.textSize = b.tam; val ok = width - 2 * margen
+            b.anchos = FloatArray(w.size) { p.measureText(w[it].text) }
+            val starts = ArrayList<Int>(); starts.add(0); var x = 0f
+            for (k in w.indices) { if (x + b.anchos[k] > ok && x > 0) { starts.add(k); x = 0f }; x += b.anchos[k] }
+            starts.add(w.size); b.ini = starts.toIntArray(); b.nFilas = b.ini.size - 1
+            b.anchoFila = FloatArray(b.nFilas) { r -> var s = 0f; for (k in b.ini[r] until b.ini[r + 1]) s += b.anchos[k]; s }
         } else {
-            val modoPlano = d.level == "plain"
-            val i = if (modoPlano) lineaPlano(t) else lineaActual(t)
-            if (i != clave || g == 0f) preparar(i, modoPlano)
-            for (k in 0..5) if (k != 2) { p.color = colores[k]; filas(c, k) }
-            if (ini.isEmpty()) { p.color = if (modoPlano) Color.WHITE else colorPalabra(0, 1, t, agIdx(d.lines.getOrNull(i)?.agent)); filas(c, 2) }
-            else {
-                val w = d.lines[i].words!!; p.textSize = g
-                val ag = agIdx(d.lines[i].agent)
-                for (r in 0 until ini.size - 1) {
-                    var px = margen; val y = yTop[2] + g * (.95f + r * 1.2f)
-                    for (k in ini[r] until ini[r + 1]) {
-                        val a = anchos[k]
-                        p.color = Color.WHITE; c.drawText(w[k].text, px, y, p)
+            b.filas = partir(ln.text, b.tam, if (activo) 4 else 2)
+            p.textSize = b.tam
+            b.anchoFila = FloatArray(b.filas.size) { p.measureText(b.filas[it]) }
+            b.nFilas = maxOf(1, b.filas.size)
+        }
+        return b
+    }
+    private fun preparar(c: Long) {
+        clave = c; g = height * .072f; margen = width * .05f
+        bloques.clear(); val l = datos.lines
+        val a0 = if (nAct > 0) act[0] else idx + 1
+        val aN = if (nAct > 0) act[nAct - 1] else idx
+        val yc = height * .30f; var y = yc
+        for (k in 0 until nAct) { val b = crear(act[k], true, g, 0); b.top = y; y += b.nFilas * b.tam * 1.2f + g * .25f; bloques.add(b) }
+        var yp = yc - g * .35f
+        for (j in a0 - 1 downTo maxOf(0, a0 - 2)) { val b = crear(j, false, g * .62f, colPrev); yp -= b.nFilas * b.tam * 1.2f; b.top = yp; yp -= g * .2f; bloques.add(b) }
+        var yn = y + g * .35f
+        for (j in aN + 1..minOf(l.size - 1, aN + 3)) { val b = crear(j, false, g * .62f, colNext); b.top = yn; yn += b.nFilas * b.tam * 1.2f + g * .2f; bloques.add(b) }
+        rapido = false
+        for (i in 0 until bloques.size) if (bloques[i].activo && bloques[i].anchos.isNotEmpty()) rapido = true
+    }
+    private fun xFila(lado: Int, ancho: Float) = when (lado) { 0 -> margen; 2 -> width - margen - ancho; else -> (width - ancho) / 2f }
+
+    private fun dibujaBloques(c: Canvas, t: Double) {
+        for (bi in 0 until bloques.size) {
+            val b = bloques[bi]
+            if (b.top > height || b.top + b.nFilas * b.tam * 1.2f < 0) continue
+            val ln = datos.lines[b.idx]; p.textSize = b.tam
+            if (!b.activo) {
+                p.color = b.color
+                for (r in b.filas.indices) c.drawText(b.filas[r], xFila(b.lado, b.anchoFila[r]), b.top + b.tam * (.95f + r * 1.2f), p)
+            } else if (b.ini.isEmpty()) {
+                p.color = colorPalabra(0, 1, t, if (b.lado == 2) 1 else 0)
+                for (r in b.filas.indices) c.drawText(b.filas[r], xFila(b.lado, b.anchoFila[r]), b.top + b.tam * (.95f + r * 1.2f), p)
+            } else {
+                val w = ln.words!!; val ag = if (b.lado == 2) 1 else 0; val base = if (b.bg) colBg else Color.WHITE
+                for (r in 0 until b.nFilas) {
+                    var px = xFila(b.lado, b.anchoFila[r]); val y = b.top + b.tam * (.95f + r * 1.2f)
+                    for (k in b.ini[r] until b.ini[r + 1]) {
+                        val a = b.anchos[k]
+                        p.color = base; c.drawText(w[k].text, px, y, p)
                         val parte = ((t - w[k].t) / maxOf(w[k].d, .05)).coerceIn(0.0, 1.0).toFloat()
-                        if (parte > 0f) { c.save(); c.clipRect(px, y - g, px + a * parte, y + g * .4f); p.color = colorPalabra(k, w.size, t, ag); c.drawText(w[k].text, px, y, p); c.restore() }
+                        if (parte > 0f) {
+                            val col = colorPalabra(k, w.size, t, ag)
+                            c.save(); c.clipRect(px - g * .3f, y - b.tam * 1.1f, px + a * parte, y + b.tam * .5f)
+                            p.color = col; p.setShadowLayer(b.tam * .3f, 0f, 0f, (col and 0x00FFFFFF) or 0xA0000000.toInt())   // brillito al cantarse
+                            c.drawText(w[k].text, px, y, p); p.clearShadowLayer(); c.restore()
+                        }
                         px += a
                     }
                 }
             }
         }
+    }
+    private fun dibujaPlano(c: Canvas) {
+        if (clave != -3L || g == 0f) {
+            clave = -3L; g = height * .072f; margen = width * .05f; plainFilas.clear()
+            for (s in plainTexto) { if (s.isBlank()) plainFilas.add("") else plainFilas.addAll(partir(s, g * .8f, 6)) }
+            scroll = minOf(scroll, maxOf(0, plainFilas.size - 1))
+        }
+        val tam = g * .8f; val paso = tam * 1.25f; p.textSize = tam; p.color = Color.WHITE
+        val libre = height - (if (!verHint) 46 * dens else 0f)
+        visFilas = ((libre - 2 * 14 * dens) / paso).toInt()
+        var y = 14 * dens + tam
+        var r = scroll
+        while (r < plainFilas.size && y < libre) { val s = plainFilas[r]; if (s.isNotEmpty()) c.drawText(s, (width - p.measureText(s)) / 2f, y, p); y += paso; r++ }
+        if (plainFilas.size > visFilas) {   // barrita que muestra en qué parte vas
+            val tot = height - 28 * dens; val h = tot * visFilas / plainFilas.size
+            val top = 14 * dens + (tot - h) * scroll / maxOf(1, plainFilas.size - visFilas)
+            marco.set(width - 10 * dens, top, width - 6 * dens, top + h); c.drawRoundRect(marco, 2 * dens, 2 * dens, barra)
+        }
+    }
+
+    override fun onDraw(c: Canvas) {
+        marco.set(1f, 1f, width - 1f, height - 1f)
+        c.drawRoundRect(marco, 14 * dens, 14 * dens, fondo); c.drawRoundRect(marco, 14 * dens, 14 * dens, if (isFocused) foco else linea)
+        val d = datos; val plano = d.level == "plain"
+        val reserva = if (!verHint) 46 * dens else 0f
+        c.save(); c.clipRect(4 * dens, 4 * dens, width - 4 * dens, height - 4 * dens - reserva)
+        if (d.level == "loading" || d.level == "none" || (!plano && d.lines.isEmpty())) {
+            p.textSize = height * .06f; p.color = Color.LTGRAY
+            c.drawText(if (d.level == "loading") "Buscando letra…" else "Sin letra", width * .05f, height * .5f, p)
+        } else if (plano) dibujaPlano(c)
+        else {
+            val t = posicion() + ajuste; val cl = grupo(t)
+            if (cl != clave || g == 0f) preparar(cl)
+            dibujaBloques(c, t)
+        }
         c.restore()
-        if (hint.isNotEmpty()) { p.textSize = height * .034f; p.color = colHint; c.drawText(hint, width * .05f, height - 10 * dens, p) }
+        if ((verHint || plano) && hint.isNotEmpty()) { p.textSize = height * .034f; p.color = colHint; c.drawText(hint, width * .05f, height - 10 * dens, p) }
         ultimoDibujo = SystemClock.uptimeMillis(); ultimaHuella = huella()
-        if (sonando()) postOnAnimation(tick)
+        if (sonando() && !plano) postOnAnimation(tick)
     }
 }
 /** Iconos de las tarjetas del inicio, dibujados (sin imágenes). 0 lupa, 1 guardadas, 2 celular. */
@@ -325,6 +401,7 @@ class Caratula(c: Context) : View(c) {
     private val dens = resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val clip = Path(); private val r = RectF()
+    private val src = Rect()   // recorte al cuadrado (los videos son 16:9)
     var img: Bitmap? = null
         set(v) { field = v; invalidate() }
     override fun onDraw(c: Canvas) {
@@ -332,7 +409,7 @@ class Caratula(c: Context) : View(c) {
         clip.reset(); clip.addRoundRect(r, 14 * dens, 14 * dens, Path.Direction.CW)
         c.save(); c.clipPath(clip)
         val b = img
-        if (b != null) c.drawBitmap(b, null, r, p) else {
+        if (b != null) { val m = minOf(b.width, b.height); src.set((b.width - m) / 2, (b.height - m) / 2, (b.width + m) / 2, (b.height + m) / 2); c.drawBitmap(b, src, r, p) } else {
             p.color = Color.parseColor("#2A226C"); c.drawRect(r, p)
             p.color = Color.parseColor("#3B2F8F"); c.drawCircle(w / 2, w * .45f, w * .35f, p)
             p.color = Color.parseColor("#4A3CA6"); c.drawCircle(w / 2, w * .45f, w * .28f, p)
