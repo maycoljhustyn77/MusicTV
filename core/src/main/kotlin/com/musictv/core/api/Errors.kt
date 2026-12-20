@@ -32,6 +32,14 @@ object Err {
     const val PLAYBACK_FAILED = "PLAYBACK_FAILED"
     const val LYRICS_BAD = "LYRICS_BAD"
 
+    // traducción de letras (v0.18)
+    /** No se pudo traducir. El `message` dice por qué (llave mala, cupo agotado, sin internet...). */
+    const val TRANSLATE_FAILED = "TRANSLATE_FAILED"
+    /** La llave de Gemini no sirve. */
+    const val TRANSLATE_KEY_BAD = "TRANSLATE_KEY_BAD"
+    /** Se acabó el cupo gratis de Gemini (se renueva cada día). */
+    const val TRANSLATE_LIMIT = "TRANSLATE_LIMIT"
+
     // guardadas y partes separadas
     const val STORAGE_FULL = "STORAGE_FULL"
     const val DOWNLOAD_FAILED = "DOWNLOAD_FAILED"

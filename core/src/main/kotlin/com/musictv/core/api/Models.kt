@@ -83,6 +83,25 @@ data class LyricsState(
  */
 data class LyricsOption(val id: String, val source: String, val provider: String?, val level: String)
 
+/**
+ * Traducción de la letra al español con IA (Gemini). Es solo texto: sin karaoke.
+ * `lines` tiene el mismo largo y el mismo orden que `LyricsState.lines` (las líneas de coro, `bg`, también vienen traducidas);
+ * si el nivel de la letra es "plain", va una por cada línea de `LyricsState.plain.split("\n")`. Una línea que no tiene
+ * qué traducir viene como "". Solo trae datos cuando `status == "ready"` y `trackId` es el de la letra que se muestra.
+ * status: "off" (apagada) | "no_key" (falta la llave de Gemini) | "waiting" (esperando la letra) | "loading" (traduciendo)
+ *   | "ready" | "none" (esta canción no tiene letra que traducir) | "error" (mira `message`).
+ */
+data class TranslationState(
+    val enabled: Boolean = false,
+    val hasKey: Boolean = false,
+    val status: String = "off",
+    val trackId: String? = null,
+    val lines: List<String> = emptyList(),
+    val message: String? = null,
+    /** Modelo de Gemini en uso (el que se eligió, o el automático). */
+    val model: String = ""
+)
+
 data class PairedDevice(val id: String, val name: String, val lastSeenMs: Long, val connected: Boolean)
 
 /**
@@ -126,4 +145,6 @@ sealed class CoreEvent {
     data class Downloaded(val id: String) : CoreEvent()
     data class LyricsReceived(val trackId: String) : CoreEvent()
     data class StemsReceived(val trackId: String) : CoreEvent()
+    /** (v0.19) El celular mandó una lista (`playlist`). `tracks` ya viene validada: ids de YouTube, textos recortados, `durationSec` si venía (si no, 0). */
+    data class PlaylistReceived(val name: String, val tracks: List<Track>) : CoreEvent()
 }

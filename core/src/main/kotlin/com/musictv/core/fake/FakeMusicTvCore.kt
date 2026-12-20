@@ -42,6 +42,27 @@ class FakeMusicTvCore(override val lowRam: Boolean = true) : MusicTvCore {
     override val downloads: StateFlow<Map<String, Int>> = _downloads
     override val events: SharedFlow<CoreEvent> = _events
 
+    private val _translation = MutableStateFlow(TranslationState())
+    override val translation: StateFlow<TranslationState> = _translation
+    private var trOn = false
+    private var trKey = false
+
+    private fun refreshTr() {
+        val l = _lyrics.value
+        _translation.value = when {
+            !trOn -> TranslationState(false, trKey, "off", l.trackId)
+            !trKey -> TranslationState(true, false, "no_key", l.trackId)
+            l.lines.isEmpty() -> TranslationState(true, true, "none", l.trackId)
+            else -> TranslationState(true, true, "ready", l.trackId, l.lines.mapIndexed { i, _ -> "Traducción de ejemplo ${i + 1}" }, null, "fake")
+        }
+    }
+
+    override fun sendPlaylist(name: String, tracks: List<Track>): Int = 0
+    override fun setTranslationEnabled(enabled: Boolean) { trOn = enabled; refreshTr() }
+    override fun setTranslationKey(key: String?) { trKey = !key.isNullOrBlank(); refreshTr() }
+    override fun setTranslationModel(model: String?) {}
+    override fun retryTranslation() { refreshTr() }
+
     private fun now() = System.currentTimeMillis()
 
     private fun fakeLyrics(t: Track): LyricsState {

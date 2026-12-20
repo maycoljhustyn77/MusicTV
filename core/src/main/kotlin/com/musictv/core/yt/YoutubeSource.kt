@@ -136,19 +136,49 @@ object YoutubeSource {
      * SOLO si eso no da nada (sin internet de música, artista raro) se cae al comportamiento de antes: los videos
      * que YouTube sugiere para ese video (`relatedItems`), sin directos ni Shorts. Puede devolver una lista vacía.
      */
-    fun related(id: String, limit: Int): List<Track> {
+    fun related(id: String, limit: Int, isSong: Boolean = false): List<Track> {
         val info = fetch(id)
         val title = info.name ?: ""
-        val key = RelatedPick.searchKey(title, info.uploaderName ?: "")
-        if (key.isNotBlank()) {
-            try {
-                val songs = RelatedPick.clean(id, title, searchSongs(key, limit + 12), limit)
-                if (songs.isNotEmpty()) return songs
-            } catch (e: Throwable) {
-                // sin red para la búsqueda: se prueba lo de antes con lo que ya se bajó
+        val uploader = info.uploaderName ?: ""
+        return RelatedPick.flow(
+            id, title, uploader, isSong, limit,
+            RelatedPick.Sources(
+                songs = { q, n -> searchSongs(q, n) },
+                mix = { seed -> mixItems(seed, 40) },
+                videos = { relatedVideos(id, info, limit) }
+            )
+        )
+    }
+
+    /**
+     * La mezcla de YouTube de un video (lista `RD<id>`, la de "Mix - ..."): canciones del mismo estilo, no solo del mismo artista.
+     * `topic` = viene de un canal "Artista - Topic" (audio oficial). Puede lanzar si YouTube no la da.
+     */
+    private fun mixItems(seedId: String, max: Int): List<RelatedPick.MixItem> {
+        try {
+            ensureInit()
+            val extractor = ServiceList.YouTube.getPlaylistExtractor("https://www.youtube.com/watch?v=$seedId&list=RD$seedId")
+            extractor.fetchPage()
+            val out = ArrayList<RelatedPick.MixItem>()
+            for (item in extractor.initialPage.items) {
+                if (item !is StreamInfoItem) continue
+                if (item.isShortFormContent) continue
+                val dur = item.duration
+                if (dur <= 0) continue
+                val vid = videoIdFrom(item.url) ?: continue
+                val up = item.uploaderName ?: ""
+                out.add(
+                    RelatedPick.MixItem(
+                        Track(vid, item.name ?: "", cleanArtist(up), dur.toDouble(), pickThumbnail(item.thumbnails, 360)),
+                        up.endsWith(" - Topic")
+                    )
+                )
+                if (out.size >= max) break
             }
+            return out
+        } catch (e: Throwable) {
+            throw wrap(e)
         }
-        return relatedVideos(id, info, limit)
     }
 
     /** Lo de antes: los `relatedItems` del video normal (mezcla de todo tipo de videos). */
@@ -287,7 +317,7 @@ object YoutubeSource {
             Candidate(
                 url = it.content,
                 userAgent = userAgentFor(it.content),
-                label = "${it.codec ?: "audio"} ${it.averageBitrate}k"
+                label = "${if (isVisionOs(it.content)) "vOS" else "web"} ${it.codec ?: "audio"} ${it.averageBitrate}k"
             )
         }
     }

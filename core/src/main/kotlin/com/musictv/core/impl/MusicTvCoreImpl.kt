@@ -18,9 +18,15 @@ import com.musictv.core.pair.PairingHub
 import com.musictv.core.saved.SavedStore
 import com.musictv.core.saved.StemReceiver
 import com.musictv.core.thumb.ThumbCache
+import com.musictv.core.translate.HttpTransport
+import com.musictv.core.translate.TranslationStore
+import com.musictv.core.translate.Translator
 import com.musictv.core.yt.YoutubeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -45,7 +51,11 @@ import java.util.concurrent.Future
  * Hilos: todo el estado se toca SOLO en el hilo principal (los comandos de afuera se pasan al principal si hace falta).
  * Lo lento (leer YouTube) corre en `net` (2 hilos) y vuelve al principal; un contador `gen` descarta respuestas viejas.
  */
-class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvCore {
+class MusicTvCoreImpl(
+    context: Context,
+    override val lowRam: Boolean,
+    private val translator: Translator = Translator(HttpTransport())
+) : MusicTvCore {
 
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -84,6 +94,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private val _storage = MutableStateFlow(StorageInfo(0L, 0L, 0L))
     private val _downloads = MutableStateFlow<Map<String, Int>>(emptyMap())
     private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val _translation = MutableStateFlow(TranslationState())
 
     override val state: StateFlow<PlayerState> = _state
     override val lyrics: StateFlow<LyricsState> = _lyrics
@@ -93,6 +104,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     override val storage: StateFlow<StorageInfo> = _storage
     override val downloads: StateFlow<Map<String, Int>> = _downloads
     override val events: SharedFlow<CoreEvent> = _events
+    override val translation: StateFlow<TranslationState> = _translation
 
     // ---------- estado interno (solo hilo principal) ----------
     private val items = ArrayList<Track>()
@@ -109,6 +121,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var candIdx = 0
     private var resolveRetried = false  // ya se reintentó en silencio la lectura de YouTube de esta canción
     private var warmed = false            // ya se calentó YouTube en este arranque
+    private val failNotes = ArrayList<String>() // qué falló en esta canción (código HTTP por formato), para el aviso de error
     private var reResolved = false    // ya se volvió a pedir la lista de formatos a YouTube para esta canción
     private var failStreak = 0        // canciones seguidas que fallaron
     private var startMs = 0L          // desde dónde empezar al cargar (y posición mostrada mientras no hay audio)
@@ -119,6 +132,15 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private var playingLocal = false  // la canción actual suena desde un archivo guardado en la tele
     private var lyricsGen = 0         // sube con cada búsqueda de letra nueva (o letra del celular): respuestas viejas se descartan
     private var lyricsJob: Future<*>? = null
+
+    // traducción de letras (solo hilo principal, salvo `trExec`)
+    private val trExec = Executors.newSingleThreadExecutor { r -> Thread(r, "tv-translate").apply { isDaemon = true } }
+    private val trStore = TranslationStore(File(app.filesDir, "translations"))
+    private var trEnabled = false
+    private var trKey: String? = null
+    private var trModel: String? = null
+    private var trGen = 0                 // sube con cada pedido nuevo: respuestas con otro número se descartan
+    private var trWorkKey: String? = null // "<id>:<huella>" de la letra que ya se está traduciendo o ya está traducida
 
     private val playerListener = object : TvPlayer.Listener {
         override fun onChanged() {
@@ -204,6 +226,13 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             val e = hub.start()
             if (e == null) nsd.register(tvName, hub.port())
             syncPairing()
+        }
+        trEnabled = prefs.getBoolean("tr_on", false)
+        trKey = prefs.getString("gemini_key", null)?.takeIf { KEY_RE.matches(it) }
+        trModel = prefs.getString("tr_model", null)?.takeIf { MODEL_RE.matches(it) }
+        // Cada vez que cambia la letra de la pantalla, se revisa si hay que traducirla
+        CoroutineScope(SupervisorJob() + Dispatchers.Unconfined).launch {
+            _lyrics.collect { onMain { refreshTranslation(false) } }
         }
         val lim = prefs.getInt("storage_mb", 0)
         storageLimitMb = if (lim in STORAGE_OPTIONS) lim else 0
@@ -628,7 +657,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     override suspend fun related(track: Track): List<Track> = withContext(Dispatchers.IO) {
         if (!ID_RE.matches(track.id)) throw CoreException(Err.BAD_ID, "Id de video inválido.")
         try {
-            YoutubeSource.related(track.id, 20).map { toApi(it) }
+            YoutubeSource.related(track.id, 20, track.isSong).map { toApi(it) }
         } catch (e: YoutubeSource.YtException) {
             throw toCore(e)
         }
@@ -648,6 +677,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     }
 
     override fun shutdown() = onMain {
+        trGen++
         lyricsGen++
         lyricsJob?.cancel(true)
         gen++
@@ -661,6 +691,114 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         ioExec.execute { hub.stop(); nsd.unregister() }
         releasePlayer()
         publish()
+    }
+
+    // ===================== traducción de letras (Gemini) =====================
+
+    override fun sendPlaylist(name: String, tracks: List<Track>): Int {
+        val nm = name.trim()
+        if (nm.isEmpty() || nm.length > 100 || tracks.isEmpty() || tracks.size > PairingHub.MAX_PLAYLIST_TRACKS ||
+            tracks.any { !ID_RE.matches(it.id) }
+        ) {
+            emitError(Err.BAD_MESSAGE, "La lista no es válida (nombre de 1 a 100 caracteres, de 1 a ${PairingHub.MAX_PLAYLIST_TRACKS} canciones con id de YouTube).")
+            return 0
+        }
+        return hub.broadcastPlaylist(nm, tracks)
+    }
+
+    override fun setTranslationEnabled(enabled: Boolean) = onMain {
+        trEnabled = enabled
+        app.getSharedPreferences("musictv_core", Context.MODE_PRIVATE).edit().putBoolean("tr_on", enabled).apply()
+        refreshTranslation(true)
+    }
+
+    override fun setTranslationKey(key: String?) = onMain {
+        val k = key?.trim()?.takeIf { it.isNotEmpty() }
+        if (k != null && !KEY_RE.matches(k)) return@onMain emitError(Err.BAD_MESSAGE, "Esa llave de Gemini no tiene un formato válido.")
+        trKey = k
+        val e = app.getSharedPreferences("musictv_core", Context.MODE_PRIVATE).edit()
+        if (k == null) e.remove("gemini_key") else e.putString("gemini_key", k)
+        e.apply()
+        refreshTranslation(true)
+    }
+
+    override fun setTranslationModel(model: String?) = onMain {
+        val m = model?.trim()?.takeIf { it.isNotEmpty() }
+        if (m != null && !MODEL_RE.matches(m)) return@onMain emitError(Err.BAD_MESSAGE, "Ese nombre de modelo no es válido.")
+        trModel = m
+        val e = app.getSharedPreferences("musictv_core", Context.MODE_PRIVATE).edit()
+        if (m == null) e.remove("tr_model") else e.putString("tr_model", m)
+        e.apply()
+        refreshTranslation(true)
+    }
+
+    override fun retryTranslation() = onMain { refreshTranslation(true) }
+
+    /** Las líneas a traducir de esa letra (mismo orden que `LyricsState.lines`, o que `plain.split("\n")`), o null si no hay. */
+    private fun translationSource(st: LyricsState): List<String>? = when (st.level) {
+        "word", "line" -> if (st.lines.isEmpty()) null else st.lines.map { it.text.trim() }
+        "plain" -> if (st.plain.isBlank()) null else st.plain.replace("\r", "").split("\n").map { it.trim() }
+        else -> null
+    }
+
+    private fun setTr(status: String, trackId: String?, lines: List<String> = emptyList(), message: String? = null) {
+        _translation.value = TranslationState(
+            enabled = trEnabled, hasKey = trKey != null, status = status, trackId = trackId,
+            lines = lines, message = message, model = trModel ?: DEFAULT_MODELS[0]
+        )
+    }
+
+    /** Pone al día `translation` según la letra que se muestra. `force` = volver a pedir aunque ya esté lista (error, cambio de llave...). */
+    private fun refreshTranslation(force: Boolean) {
+        val st = _lyrics.value
+        val tid = st.trackId
+        if (!trEnabled) { trGen++; trWorkKey = null; return setTr("off", tid) }
+        val key = trKey
+        if (key == null) { trGen++; trWorkKey = null; return setTr("no_key", tid) }
+        if (tid == null || st.level == "loading") { trGen++; trWorkKey = null; return setTr("waiting", tid) }
+        val src = translationSource(st)
+        if (src == null) { trGen++; trWorkKey = null; return setTr("none", tid) }
+        if (src.size > MAX_TR_LINES) { trGen++; trWorkKey = null; return setTr("error", tid, message = "Esta letra es demasiado larga para traducirla.") }
+        val work = tid + ":" + TranslationStore.hash(src)
+        if (!force && work == trWorkKey && _translation.value.status.let { it == "loading" || it == "ready" }) {
+            // ya se está haciendo / ya está hecha: solo se refrescan los flags (llave, encendido)
+            return
+        }
+        trWorkKey = work
+        val g = ++trGen
+        val t = cur()?.takeIf { it.id == tid }
+        val title = t?.title ?: ""
+        val artist = t?.artist ?: ""
+        val models = if (trModel != null) listOf(trModel!!) else DEFAULT_MODELS
+        setTr("loading", tid)
+        trExec.execute {
+            try {
+                val cached = trStore.get(tid, src)
+                val out = cached ?: translator.translate(key, models, title, artist, src).also { trStore.put(tid, src, it) }
+                onMain { if (g == trGen) setTr("ready", tid, out) }
+            } catch (e: Translator.TranslateException) {
+                Log.w(TAG, "Traducción falló: ${e.kind}")
+                onMain {
+                    if (g == trGen) {
+                        trWorkKey = null // para que "reintentar" y el próximo cambio de letra sí vuelvan a pedir
+                        setTr("error", tid, message = e.message)
+                        emitError(
+                            when (e.kind) { "KEY_BAD" -> Err.TRANSLATE_KEY_BAD; "LIMIT" -> Err.TRANSLATE_LIMIT; else -> Err.TRANSLATE_FAILED },
+                            e.message ?: "No pude traducir la letra."
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Traducción falló: ${e.javaClass.simpleName}")
+                onMain {
+                    if (g == trGen) {
+                        trWorkKey = null
+                        setTr("error", tid, message = "Algo falló al traducir.")
+                        emitError(Err.TRANSLATE_FAILED, "Algo falló al traducir la letra.")
+                    }
+                }
+            }
+        }
     }
 
     // ===================== motor interno =====================
@@ -686,6 +824,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         candIdx = 0
         reResolved = false
         resolveRetried = false
+        failNotes.clear()
         startMs = from
         playingLocal = false
         playingStem = false
@@ -792,7 +931,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
     private fun loadCandidate(posMs: Long) {
         val t = cur()
         val c = cands.getOrNull(candIdx)
-        if (t == null || c == null) return failCurrent(Err.PLAYBACK_FAILED, "No pude reproducir esa canción.", skip = true)
+        if (t == null || c == null) return failCurrent(Err.PLAYBACK_FAILED, "No pude reproducir esa canción." + detail(), skip = true)
         val tv = ensurePlayer()
         ensureService()
         startMs = posMs
@@ -804,6 +943,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
 
     private fun handlePlayerError(networkDown: Boolean, message: String) {
         Log.w(TAG, "Error del reproductor: $message (formato ${candIdx + 1}/${cands.size})")
+        if (failNotes.size < 8) failNotes.add("${cands.getOrNull(candIdx)?.label ?: "?"}: $message")
         val tv = TvPlayer.peek()
         val pos = tv?.positionMs() ?: 0L
         val g = gen
@@ -851,8 +991,12 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
             resolve(t.id, g)
             return
         }
-        failCurrent(Err.PLAYBACK_FAILED, "No pude reproducir esa canción.", skip = true)
+        failCurrent(Err.PLAYBACK_FAILED, "No pude reproducir esa canción." + detail(), skip = true)
     }
+
+    /** Resumen corto de qué falló (para diagnosticar con una foto de la pantalla): " [formato: motivo; ...]". */
+    private fun detail(): String =
+        if (failNotes.isEmpty()) "" else " [" + failNotes.joinToString("; ").take(300) + "]"
 
     /** Marca la canción actual como fallida: avisa, y salta a la siguiente (máximo 3 seguidas) si `skip`. */
     private fun failCurrent(code: String, message: String, skip: Boolean) {
@@ -919,7 +1063,7 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         net.execute {
             var found: List<YoutubeSource.Track> = emptyList()
             try {
-                found = YoutubeSource.related(t.id, 12)
+                found = YoutubeSource.related(t.id, 12, t.isSong)
             } catch (e: Throwable) {
                 Log.w(TAG, "Autoplay: no pude traer relacionados (${e.javaClass.simpleName})")
             }
@@ -1309,6 +1453,11 @@ class MusicTvCoreImpl(context: Context, override val lowRam: Boolean) : MusicTvC
         const val AUTO_ID = "auto"
         const val MAX_QUEUE = 100
         const val MAX_FAIL_STREAK = 3
+        const val MAX_TR_LINES = 400
+        /** Modelos de Gemini a probar en orden (si uno no existe, 404, pasa al siguiente). Los dos primeros son los Flash-Lite que recomienda la documentación de Google. */
+        val DEFAULT_MODELS = com.musictv.core.translate.TranslatePrompt.DEFAULT_MODELS
+        val KEY_RE = Regex("^[\\x21-\\x7E]{16,200}$")
+        val MODEL_RE = Regex("^[A-Za-z0-9._-]{3,60}$")
         const val TICK_MS = 500L
         const val IDLE_RELEASE_MS = 60_000L
         const val MB = 1_048_576L

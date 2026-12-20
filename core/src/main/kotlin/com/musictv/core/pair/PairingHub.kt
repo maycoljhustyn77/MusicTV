@@ -275,6 +275,20 @@ class PairingHub(
         for (c in targets) c.offerQueue(json)
     }
 
+    /** Manda una lista a todos los celulares conectados. Devuelve a cuántos. */
+    fun broadcastPlaylist(name: String, tracks: List<Track>): Int {
+        val a = org.json.JSONArray()
+        for (t in tracks) {
+            val o = JSONObject().put("id", t.id).put("title", t.title).put("artist", t.artist)
+            if (t.durationSec > 0) o.put("durationSec", t.durationSec)
+            a.put(o)
+        }
+        val line = JSONObject().put("t", "playlist").put("v", 1).put("name", name).put("tracks", a).toString()
+        val targets = synchronized(lock) { clients.filter { it.authed } }
+        for (c in targets) c.send(line)
+        return targets.size
+    }
+
     fun broadcastError(code: String, message: String) {
         val line = err(code, message, null)
         val targets = synchronized(lock) { clients.filter { it.authed } }
@@ -473,7 +487,7 @@ class PairingHub(
             }
             val t = (j.opt("t") as? String) ?: ""
             val n = echoOf(j)
-            if (size > MAX_LINE && t != "lyrics") {
+            if (size > MAX_LINE && t != "lyrics" && t != "playlist") {
                 send(err(Err.TOO_BIG, "El mensaje es demasiado grande.", n))
                 flushAndClose()
                 return
@@ -642,6 +656,37 @@ class PairingHub(
                     val on = j.opt("on") as? Boolean ?: return bad(n, "on debe ser true o false")
                     core.setAutoplay(on)
                 }
+                "playlist" -> {
+                    val name = cleanText(j.opt("name") as? String, 100).trim()
+                    if (name.isEmpty()) return bad(n, "name no puede estar vacío")
+                    val arr = j.opt("tracks") as? org.json.JSONArray ?: return bad(n, "tracks debe ser una lista")
+                    if (arr.length() == 0 || arr.length() > MAX_PLAYLIST_TRACKS) return bad(n, "tracks: de 1 a $MAX_PLAYLIST_TRACKS canciones")
+                    val list = ArrayList<Track>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.opt(i) as? JSONObject ?: return bad(n, "tracks[$i] debe ser un objeto")
+                        val id = o.opt("id") as? String
+                        if (id == null || !ID_RE.matches(id)) { send(err(Err.BAD_ID, "tracks[$i]: id de canción inválido.", n)); return }
+                        val d = (o.opt("durationSec") as? Number)?.toDouble() ?: 0.0
+                        if (d.isNaN() || d < 0.0 || d > 86_400.0) return bad(n, "tracks[$i].durationSec fuera de rango")
+                        list.add(Track("youtube", id, cleanText(o.opt("title") as? String, 200), cleanText(o.opt("artist") as? String, 200), d.toInt(), null))
+                    }
+                    onEvent(CoreEvent.PlaylistReceived(name, list))
+                    send(JSONObject().put("t", "playlistOk").put("name", name).put("count", list.size).also { if (n != null) it.put("n", n) }.toString())
+                }
+                "translate" -> {
+                    val on = j.opt("on") as? Boolean ?: return bad(n, "on debe ser true o false")
+                    core.setTranslationEnabled(on)
+                    send(JSONObject().put("t", "translateOk").put("on", on).also { if (n != null) it.put("n", n) }.toString())
+                }
+                "translateKey" -> {
+                    // key = "" (o null) borra la llave. La llave NUNCA se devuelve ni se escribe en el log.
+                    val k = j.opt("key")
+                    if (k != null && k !is String && k != JSONObject.NULL) return bad(n, "key debe ser texto")
+                    val key = (k as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    if (key != null && key.length > 200) return bad(n, "key demasiado larga")
+                    core.setTranslationKey(key)
+                    send(JSONObject().put("t", "translateKeyOk").put("hasKey", key != null).also { if (n != null) it.put("n", n) }.toString())
+                }
                 "dequeue" -> core.removeFromQueue(intOf(j, "index", 0, 1000) ?: return bad(n, "index fuera de rango"))
                 "playIndex" -> core.playQueueIndex(intOf(j, "index", 0, 1000) ?: return bad(n, "index fuera de rango"))
                 "move" -> {
@@ -777,6 +822,8 @@ class PairingHub(
         private const val MAX_PRE_AUTH_LINE = 4 * 1024 // antes de identificarse
         private const val MAX_LINE = 64 * 1024
         private const val MAX_LYRICS_LINE = 512 * 1024
+        /** Canciones por lista (en los dos sentidos). */
+        const val MAX_PLAYLIST_TRACKS = 300
         private const val PRE_AUTH_TIMEOUT_MS = 10_000
         private const val AUTH_TIMEOUT_MS = 60_000
         private const val WRITE_STUCK_MS = 10_000L

@@ -89,6 +89,8 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         var ini = IntArray(0); var anchos = FloatArray(0); var anchoFila = FloatArray(0)
         var textos: Array<String> = emptyArray()   // palabras tal como se dibujan (con su espacio)
         var nFilas = 1; var top = 0f
+        var trad: List<String> = emptyList(); var anchoTrad = FloatArray(0); var tamT = 0f   // traducción debajo de la línea
+        fun alto(): Float = nFilas * tam * 1.2f + (if (trad.isNotEmpty()) trad.size * tamT * 1.2f + tam * .08f else 0f)
     }
     var datos = LyricsState()
         set(v) { field = v; preparaDatos(v); clave = -2L; idx = -1; scroll = 0; hint() }
@@ -97,6 +99,8 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     var ajuste = 0.0
         set(v) { field = v; hint() }
     var alGuardar: (Int, Double) -> Unit = { _, _ -> }
+    var traduccion: List<String> = emptyList()   // la línea i de la letra se traduce en traduccion[i] (vacía = sin traducción)
+        set(v) { if (v !== field) { field = v; clave = -2L; invalidate() } }
     var verHint = true   // false cuando la pantalla ya trae sus propios botones de sincronía
     fun ajustar(d: Double) { ajuste = Math.round((ajuste + d).coerceIn(-3.0, 3.0) * 10) / 10.0; alGuardar(modoColor, ajuste) }
     private var fin = DoubleArray(0)
@@ -108,6 +112,9 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     private val foco = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3 * dens; color = Color.parseColor("#F2A6D8") }
     private val barra = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#8A82B8") }
     private val colHint = Color.parseColor("#D9D2FF")
+    private val colTrad = Color.parseColor("#CFC8F5")
+    private val pt = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT; textAlign = Paint.Align.LEFT }
+    private val plainEsTrad = ArrayList<Boolean>()
     private val colPrev = Color.parseColor("#5F5798"); private val colNext = Color.parseColor("#8A82B8")
     private val colBg = Color.parseColor("#C9C2F2")
     private val marco = RectF()
@@ -171,7 +178,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
             if (!w.isNullOrEmpty()) w.maxOf { it.t + it.d }
             else { var j = i + 1; while (j < l.size && (l[j].bg || l[j].t <= l[i].t)) j++; if (j < l.size) l[j].t else l[i].t + 4.0 }
         }
-        plainTexto = v.plain.lines()
+        plainTexto = v.plain.split("\n")
     }
     private fun colorPalabra(k: Int, n: Int, t: Double, ag: Int = 0): Int {
         if (ag > 0) return alt[(ag - 1) % 3]   // la voz 2 (derecha) con su propio color
@@ -243,6 +250,11 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
             b.anchoFila = FloatArray(b.filas.size) { p.measureText(b.filas[it]) }
             b.nFilas = maxOf(1, b.filas.size)
         }
+        val tr = if (datos.level == "plain") null else traduccion.getOrNull(j)
+        if (!tr.isNullOrBlank()) {
+            b.tamT = b.tam * (if (activo) .5f else .62f); b.trad = partir(tr, b.tamT, 2)
+            pt.textSize = b.tamT; b.anchoTrad = FloatArray(b.trad.size) { pt.measureText(b.trad[it]) }
+        }
         return b
     }
     private fun preparar(c: Long) {
@@ -251,11 +263,11 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         val a0 = if (nAct > 0) act[0] else idx + 1
         val aN = if (nAct > 0) act[nAct - 1] else idx
         val yc = height * .30f; var y = yc
-        for (k in 0 until nAct) { val b = crear(act[k], true, g, 0); b.top = y; y += b.nFilas * b.tam * 1.2f + g * .25f; bloques.add(b) }
+        for (k in 0 until nAct) { val b = crear(act[k], true, g, 0); b.top = y; y += b.alto() + g * .25f; bloques.add(b) }
         var yp = yc - g * .35f
-        for (j in a0 - 1 downTo maxOf(0, a0 - 2)) { val b = crear(j, false, g * .62f, colPrev); yp -= b.nFilas * b.tam * 1.2f; b.top = yp; yp -= g * .2f; bloques.add(b) }
+        for (j in a0 - 1 downTo maxOf(0, a0 - 2)) { val b = crear(j, false, g * .62f, colPrev); yp -= b.alto(); b.top = yp; yp -= g * .2f; bloques.add(b) }
         var yn = y + g * .35f
-        for (j in aN + 1..minOf(l.size - 1, aN + 3)) { val b = crear(j, false, g * .62f, colNext); b.top = yn; yn += b.nFilas * b.tam * 1.2f + g * .2f; bloques.add(b) }
+        for (j in aN + 1..minOf(l.size - 1, aN + 3)) { val b = crear(j, false, g * .62f, colNext); b.top = yn; yn += b.alto() + g * .2f; bloques.add(b) }
         rapido = false
         for (i in 0 until bloques.size) if (bloques[i].activo && bloques[i].anchos.isNotEmpty()) rapido = true
     }
@@ -264,7 +276,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     private fun dibujaBloques(c: Canvas, t: Double) {
         for (bi in 0 until bloques.size) {
             val b = bloques[bi]
-            if (b.top > height || b.top + b.nFilas * b.tam * 1.2f < 0) continue
+            if (b.top > height || b.top + b.alto() < 0) continue
             val ln = datos.lines[b.idx]; p.textSize = b.tam
             if (!b.activo) {
                 p.color = b.color
@@ -291,12 +303,25 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
                     }
                 }
             }
+            if (b.trad.isNotEmpty()) {
+                pt.textSize = b.tamT; pt.color = if (b.activo) colTrad else b.color
+                val y0 = b.top + b.nFilas * b.tam * 1.2f
+                for (r in b.trad.indices) c.drawText(b.trad[r], xFila(b.lado, b.anchoTrad[r]), y0 + b.tamT * (.95f + r * 1.2f), pt)
+            }
         }
     }
     private fun dibujaPlano(c: Canvas) {
         if (clave != -3L || g == 0f) {
             clave = -3L; g = height * .072f; margen = width * .05f; plainFilas.clear()
-            for (s in plainTexto) { if (s.isBlank()) plainFilas.add("") else plainFilas.addAll(partir(s, g * .8f, 6)) }
+            plainEsTrad.clear()
+            for ((n, s) in plainTexto.withIndex()) {
+                if (s.isBlank()) { plainFilas.add(""); plainEsTrad.add(false) }
+                else {
+                    for (x in partir(s, g * .8f, 6)) { plainFilas.add(x); plainEsTrad.add(false) }
+                    val tr = traduccion.getOrNull(n)
+                    if (!tr.isNullOrBlank()) for (x in partir(tr, g * .6f, 3)) { plainFilas.add(x); plainEsTrad.add(true) }
+                }
+            }
             scroll = minOf(scroll, maxOf(0, plainFilas.size - 1))
         }
         val tam = g * .8f; val paso = tam * 1.25f; p.textSize = tam; p.color = Color.WHITE
@@ -304,7 +329,12 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         visFilas = ((libre - 2 * 14 * dens) / paso).toInt()
         var y = 14 * dens + tam
         var r = scroll
-        while (r < plainFilas.size && y < libre) { val s = plainFilas[r]; if (s.isNotEmpty()) c.drawText(s, (width - p.measureText(s)) / 2f, y, p); y += paso; r++ }
+        while (r < plainFilas.size && y < libre) { val s = plainFilas[r]
+            if (s.isNotEmpty()) {
+                if (plainEsTrad[r]) { pt.textSize = g * .6f; pt.color = colTrad; c.drawText(s, (width - pt.measureText(s)) / 2f, y, pt) }
+                else c.drawText(s, (width - p.measureText(s)) / 2f, y, p)
+            }
+            y += paso; r++ }
         if (plainFilas.size > visFilas) {   // barrita que muestra en qué parte vas
             val tot = height - 28 * dens; val h = tot * visFilas / plainFilas.size
             val top = 14 * dens + (tot - h) * scroll / maxOf(1, plainFilas.size - visFilas)
@@ -343,6 +373,7 @@ class Icono(c: Context, private val tipo: Int, private val col: Int) : View(c) {
         val s = width.toFloat(); p.color = col; p.strokeWidth = 4 * dens; p.strokeCap = Paint.Cap.ROUND
         when (tipo) {
             0 -> { p.style = Paint.Style.STROKE; c.drawCircle(s * .42f, s * .42f, s * .26f, p); c.drawLine(s * .62f, s * .62f, s * .86f, s * .86f, p) }
+            3 -> { p.style = Paint.Style.STROKE; for (n in 0..2) c.drawLine(s * .12f, s * (.22f + n * .28f), s * (if (n == 2) .55f else .88f), s * (.22f + n * .28f), p) }
             1 -> { p.style = Paint.Style.FILL; ph.reset(); ph.moveTo(s * .28f, s * .12f); ph.lineTo(s * .72f, s * .12f); ph.lineTo(s * .72f, s * .88f); ph.lineTo(s * .5f, s * .68f); ph.lineTo(s * .28f, s * .88f); ph.close(); c.drawPath(ph, p) }
             else -> { p.style = Paint.Style.STROKE; c.drawRoundRect(s * .3f, s * .08f, s * .7f, s * .92f, 6 * dens, 6 * dens, p); p.style = Paint.Style.FILL; c.drawCircle(s * .5f, s * .78f, 2.5f * dens, p) }
         }

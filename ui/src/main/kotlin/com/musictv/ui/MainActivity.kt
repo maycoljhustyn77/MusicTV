@@ -7,7 +7,10 @@ import android.graphics.*
 import android.graphics.drawable.*
 import android.os.*
 import android.view.*
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.OpenableColumns
+import java.io.File
 import android.text.TextUtils
 import android.view.inputmethod.EditorInfo
 import java.net.HttpURLConnection
@@ -19,7 +22,7 @@ import com.musictv.core.CoreProvider
 import com.musictv.core.api.*
 import kotlinx.coroutines.*
 
-private enum class P { INICIO, BUSCAR, GUARDADAS, REPRODUCTOR, COLA, CELULAR }
+private enum class P { INICIO, BUSCAR, GUARDADAS, REPRODUCTOR, COLA, CELULAR, LISTAS, LISTA }
 
 class MainActivity : Activity() {
     private lateinit var core: MusicTvCore
@@ -35,6 +38,8 @@ class MainActivity : Activity() {
     private val relojLetra = RelojLetra()
     private var seekObjetivo: Double? = null
     private var letraRef: Letra? = null
+    private lateinit var listas: Listas
+    private var listaActual = ""
     private var tabLetra: View? = null
     private var ultimoEstadoMs = 0L
     private var nE = 0; private var nR = 0; private var nB = 0   // diagnóstico: estados recibidos, refrescos de pantalla, ciclos de la barra
@@ -65,6 +70,113 @@ class MainActivity : Activity() {
                 .setNegativeButton("Cerrar", null).show()
         }
     }
+    // ---------------- Mis listas ----------------
+    private fun pedirTexto(titulo: String, inicial: String, ok: (String) -> Unit) {
+        val campo = EditText(this).apply { setText(inicial); isSingleLine = true; setTextColor(Color.WHITE) }
+        AlertDialog.Builder(this).setTitle(titulo).setView(campo).setPositiveButton("Aceptar") { _, _ -> ok(campo.text.toString()) }.setNegativeButton("Cancelar", null).show()
+    }
+    private fun agregarALista(t0: Track) {
+        val t = t0.copy(title = t0.title.removePrefix("▶ "))
+        val nombres = listas.todas.map { it.nombre + "  (" + it.pistas.size + ")" } + "＋ Nueva lista…"
+        AlertDialog.Builder(this).setTitle("Agregar a una lista").setItems(nombres.toTypedArray()) { _, i ->
+            if (i < listas.todas.size) { val l = listas.todas[i]; aviso(if (listas.agregar(l, t)) "Agregada a «${l.nombre}»" else "Ya estaba en «${l.nombre}»") }
+            else pedirTexto("Nombre de la lista", "") { n -> val l = listas.nueva(n); listas.agregar(l, t); aviso("Lista «${l.nombre}» creada") }
+        }.setNegativeButton("Cerrar", null).show()
+    }
+    private fun reproducirLista(l: Lista, desde: Int, aleatorio: Boolean) {
+        val pistas = if (aleatorio) l.pistas.shuffled() else l.pistas.drop(desde)
+        if (pistas.isEmpty()) { aviso("La lista está vacía"); return }
+        tocar { core.play(pistas[0]); core.clearQueue(); for (t in pistas.drop(1).take(99)) core.enqueue(t) }
+    }
+    private fun menuLista(l: Lista) = menu(l.nombre,
+        "Reproducir todo" to { reproducirLista(l, 0, false) }, "Aleatorio" to { reproducirLista(l, 0, true) },
+        "Renombrar" to { pedirTexto("Nuevo nombre", l.nombre) { n -> listas.renombrar(l, n); listaActual = l.nombre; ir(pantalla) } },
+        "Enviar al celular" to { enviarLista(l) },
+        "Exportar (M3U y CSV)" to { exportar(l) },
+        "Borrar la lista" to { listas.borrar(l); ir(P.LISTAS) })
+    /** El celular mandó una lista: si ya tienes una con ese nombre se le agregan las nuevas; si no, se crea. */
+    private fun recibirLista(nombre: String, pistas: List<Track>) {
+        val ex = listas.todas.firstOrNull { it.nombre.equals(nombre.trim(), true) }
+        val l = ex ?: listas.nueva(nombre)
+        val nuevas = listas.agregarVarias(l, pistas)
+        aviso(if (ex == null) "Lista «${l.nombre}» recibida del celular: $nuevas canciones" else "«${l.nombre}»: $nuevas canciones nuevas del celular")
+        if (pantalla == P.LISTAS || (pantalla == P.LISTA && listaActual == l.nombre)) ir(pantalla)
+    }
+    /** Manda la lista a los celulares conectados (hasta 300 canciones). */
+    private fun enviarLista(l: Lista) {
+        if (l.pistas.isEmpty()) { aviso("La lista está vacía"); return }
+        val n = core.sendPlaylist(l.nombre.take(100), l.pistas.take(300))
+        aviso(if (n > 0) "Lista enviada a $n celular(es)" else "No hay ningún celular conectado")
+    }
+    private fun carpetaListas() = File(getExternalFilesDir(null), "listas").apply { mkdirs() }
+    private fun exportar(l: Lista) {
+        try {
+            val base = l.nombre.replace(Regex("[^A-Za-z0-9áéíóúñÁÉÍÓÚÑ _-]"), "_")
+            File(carpetaListas(), "$base.m3u").writeText(listas.m3u(l)); File(carpetaListas(), "$base.csv").writeText(listas.csv(l))
+            aviso("Guardadas en: ${carpetaListas().path}")
+        } catch (e: Exception) { aviso("No se pudo guardar el archivo") }
+    }
+    private fun importar() {
+        val archivos = carpetaListas().listFiles { f -> f.isFile && f.name.lowercase().let { it.endsWith(".m3u") || it.endsWith(".m3u8") || it.endsWith(".csv") || it.endsWith(".txt") } }?.sortedBy { it.name } ?: emptyList()
+        val op = listOf("Elegir un archivo de la tele o de un USB…") + archivos.map { it.name }
+        AlertDialog.Builder(this).setTitle("Importar lista (CSV o M3U)").setItems(op.toTypedArray()) { _, i ->
+            if (i == 0) elegirArchivo() else try { importarTexto(archivos[i - 1].nameWithoutExtension, archivos[i - 1].readText()) } catch (e: Exception) { aviso("No se pudo leer el archivo") }
+        }.setNegativeButton("Cerrar", null).show()
+        aviso("También puedes dejar archivos en: ${carpetaListas().path}")
+    }
+    private fun elegirArchivo() {
+        try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }, 77) }
+        catch (e: Exception) { aviso("Esta tele no tiene selector de archivos. Deja el archivo en la carpeta de la app.") }
+    }
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        val uri = data?.data
+        if (req != 77 || res != RESULT_OK || uri == null) return
+        var nombre = "Importada"
+        try { contentResolver.query(uri, null, null, null, null)?.use { c -> if (c.moveToFirst()) { val k = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (k >= 0) nombre = c.getString(k).substringBeforeLast('.') } } } catch (e: Exception) { }
+        scope.launch {
+            val txt = withContext(Dispatchers.IO) { try { contentResolver.openInputStream(uri)?.use { s -> val b = s.readBytes(); if (b.size > 2_000_000) null else String(b, Charsets.UTF_8) } } catch (e: Exception) { null } }
+            if (txt == null) aviso("No se pudo leer el archivo (o es muy grande)") else importarTexto(nombre, txt)
+        }
+    }
+    /** Las canciones con link o id de YouTube entran directo; a las demás se les busca la canción de YouTube Music por título y artista. */
+    private fun importarTexto(nombre: String, texto: String) {
+        val entradas = leerLista(texto).take(300)
+        if (entradas.isEmpty()) { aviso("No encontré canciones en ese archivo"); return }
+        val l = listas.nueva(nombre); aviso("Importando ${entradas.size} canciones…")
+        scope.launch {
+            var bien = 0; var mal = 0
+            for ((n, e) in entradas.withIndex()) {
+                val t: Track? = if (e.id != null) Track("youtube", e.id, e.titulo.ifBlank { e.id }, e.artista, e.dur, "https://i.ytimg.com/vi/${e.id}/hqdefault.jpg")
+                    else try { val r = core.search((e.artista + " " + e.titulo).trim()); r.firstOrNull { it.isSong } ?: r.firstOrNull() } catch (x: CoreException) { null }
+                if (t != null) { listas.agregar(l, t); bien++ } else mal++
+                if (n % 10 == 9 && n + 1 < entradas.size) aviso("Importando… ${n + 1} de ${entradas.size}")
+            }
+            aviso("«${l.nombre}»: $bien canciones" + if (mal > 0) " ($mal no se encontraron)" else "")
+            if (pantalla == P.LISTAS || pantalla == P.LISTA) ir(pantalla)
+        }
+    }
+
+    private var errDlg: AlertDialog? = null
+    /** Los fallos de reproducción traen el detalle de qué pasó (para diagnosticar con una foto): se muestran completos. */
+    private fun dialogoError(code: String, m: String) {
+        errDlg?.dismiss()
+        errDlg = AlertDialog.Builder(this).setTitle(if (code == "YT_FAILED") "No se pudo abrir el video" else "No se pudo reproducir").setMessage(m).setPositiveButton("Cerrar", null).show()
+    }
+    // ---------------- Traducción de la letra (Gemini) ----------------
+    private fun pedirLlave() = pedirTexto("Llave de Gemini (de aistudio.google.com/apikey). Más fácil: pégala desde la app del celular", "") { k -> core.setTranslationKey(k.trim()); if (k.isNotBlank()) aviso("Llave guardada") }
+    private fun traduccionMenu() {
+        val tr = core.translation.value
+        if (!tr.enabled) { core.setTranslationEnabled(true); if (!tr.hasKey) pedirLlave(); return }
+        val ops = ArrayList<Pair<String, () -> Unit>>()
+        if (!tr.hasKey || tr.status == "no_key") ops.add("Poner la llave de Gemini" to { pedirLlave() })
+        if (tr.status == "error") ops.add("Reintentar" to { core.retryTranslation() })
+        ops.add("Apagar la traducción" to { core.setTranslationEnabled(false) })
+        if (tr.hasKey) { ops.add("Cambiar la llave de Gemini" to { pedirLlave() }); ops.add("Quitar la llave" to { core.setTranslationKey(null); aviso("Llave borrada") }) }
+        ops.add("Modelo de Gemini (avanzado)" to { pedirTexto("Modelo (vacío = automático). Ahora: ${tr.model.ifEmpty { "automático" }}", "") { x -> core.setTranslationModel(x.trim().ifEmpty { null }) } })
+        menu("Traducción al español", *ops.toTypedArray())
+    }
     private fun refrescar() { nR++; seguro("pantalla") { alCambiar() } }
     private val limpiarSeek = Runnable { seekObjetivo = null }
     private var atrasDialogo: AlertDialog? = null
@@ -84,7 +196,7 @@ class MainActivity : Activity() {
             diag.execute {
                 val mi = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
                 fun mb(k: String) = (mi.getMemoryStat(k)?.toInt() ?: 0) / 1024
-                val txt = "UI-C14 · Total ${mi.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuad / 5} c/s · $ms ms" + extra
+                val txt = "UI-C17 · Total ${mi.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuad / 5} c/s · $ms ms" + extra
                 runOnUiThread { medidor.text = txt }
             }
             if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }
@@ -101,6 +213,7 @@ class MainActivity : Activity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         core = CoreProvider.get(applicationContext)
+        listas = Listas(applicationContext)
         val dm = resources.displayMetrics
         window.setBackgroundDrawable(BitmapDrawable(resources, fondoEspacial(dm.widthPixels, dm.heightPixels)))
         raiz = FrameLayout(this)
@@ -123,11 +236,13 @@ class MainActivity : Activity() {
         scope.launch { core.queue.collect { refrescar() } }
         scope.launch { core.storage.collect { refrescar() } }
         scope.launch { core.downloads.collect { refrescar() } }
+        scope.launch { core.translation.collect { refrescar() } }
         scope.launch { core.saved.collect { alCambiar() } }
         scope.launch { core.events.collect {
             when (it) {
-                is CoreEvent.Error -> aviso(textoError(it.code, it.message))
+                is CoreEvent.Error -> if (it.code == "PLAYBACK_FAILED" || it.code == "YT_FAILED") dialogoError(it.code, it.message) else aviso(textoError(it.code, it.message))
                 is CoreEvent.StemsReceived -> aviso("Llegaron voz y música")
+                is CoreEvent.PlaylistReceived -> recibirLista(it.name, it.tracks)
                 is CoreEvent.LyricsReceived -> aviso("Letra recibida del celular")
                 is CoreEvent.PhoneConnected -> aviso("Conectado: ${it.name}")
                 is CoreEvent.Downloaded -> aviso("Canción guardada")
@@ -144,6 +259,9 @@ class MainActivity : Activity() {
         "QUEUE_FULL" -> "La cola está llena (100)."
         "TOO_MANY_CLIENTS" -> "Ya hay 2 celulares conectados."
         "BAD_ID" -> "Esa canción no se reconoce."
+        "TRANSLATE_KEY_BAD" -> "La llave de Gemini no sirve."
+        "TRANSLATE_LIMIT" -> "Se acabó el cupo gratis de Gemini de hoy (se renueva cada día)."
+        "TRANSLATE_FAILED" -> m
         "NOT_READY" -> "Esa función todavía no está lista."
         "NO_NETWORK" -> "La tele no tiene internet."
         "YT_FAILED" -> "No se pudo abrir ese video."
@@ -240,7 +358,7 @@ class MainActivity : Activity() {
         addView(TextView(context).apply { text = sub; textSize = 13f; setTextColor(Color.parseColor("#B9B0E8")); gravity = Gravity.CENTER }, -2, -2)
         setOnFocusChangeListener { v, f -> v.scaleX = if (f) 1.07f else 1f; v.scaleY = v.scaleX }
         setOnClickListener { accion() }
-        en.addView(this, LinearLayout.LayoutParams(dp(210), dp(150)).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) })
+        en.addView(this, LinearLayout.LayoutParams(dp(190), dp(150)).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) })
     }
 
     /** Portadas: las baja el núcleo (core.cover, UNA caché compartida de ~6 MB); aquí no se guarda ninguna. */
@@ -277,6 +395,7 @@ class MainActivity : Activity() {
                 caja.addView(fila, -2, -2)
                 tarjeta(fila, "Buscar", "Encuentra canciones", 0, ROSA) { ir(P.BUSCAR) }.requestFocus()
                 tarjeta(fila, "Guardadas", "Para oír sin internet", 1, AMARILLO) { ir(P.GUARDADAS) }
+                tarjeta(fila, "Mis listas", "Tu biblioteca", 3, Color.parseColor("#7C5CFF")) { ir(P.LISTAS) }
                 tarjeta(fila, "Conectar celular", "Letra y control remoto", 2, Color.parseColor("#2DE2E6")) { ir(P.CELULAR) }
                 val f2 = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 caja.addView(f2, -2, -2)
@@ -298,6 +417,7 @@ class MainActivity : Activity() {
                     "Escuchar ahora" to { tocar { core.play(t) } },
                     "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
                     "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") },
+                    "Agregar a una lista" to { agregarALista(t) },
                     "Guardar para oír sin internet" to { core.save(t); aviso("Guardando…") }) })
                 poner(ultimosResultados)
                 boton("Borrar", filaB) { campo.setText(""); ultimaBusqueda = ""; ultimosResultados = emptyList(); poner(emptyList()); campo.requestFocus() }
@@ -312,10 +432,35 @@ class MainActivity : Activity() {
                 }
                 if (ultimosResultados.isEmpty()) campo.requestFocus() else ultimaLista?.requestFocus()
             }
+            P.LISTAS -> {
+                texto("Mis listas", 28f)
+                texto(if (listas.todas.isEmpty()) "Crea una con «Nueva lista», o agrega canciones con OK apretado → Agregar a una lista" else "OK: abrir · OK apretado: más opciones", 14f)
+                val poner = lista({ i, _ -> listaActual = listas.todas[i].nombre; ir(P.LISTA) }, { i, _ -> menuLista(listas.todas[i]) })
+                val fila = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                caja.addView(fila, -1, -2)
+                boton("Nueva lista", fila) { pedirTexto("Nombre de la lista", "") { n -> listaActual = listas.nueva(n).nombre; ir(P.LISTA) } }
+                boton("Importar CSV / M3U", fila) { importar() }
+                alCambiar = { poner(listas.todas.map { l -> Track("lista", "lista:" + l.nombre, l.nombre, "${l.pistas.size} canciones", 0, l.pistas.firstOrNull()?.thumbnailUrl) }) }
+            }
+            P.LISTA -> {
+                val l = listas.todas.firstOrNull { it.nombre == listaActual }
+                if (l == null) { ir(P.LISTAS); return }
+                texto(l.nombre, 28f)
+                texto("${l.pistas.size} canciones · OK: escuchar desde aquí · OK apretado: más opciones", 14f)
+                val poner = lista({ i, _ -> reproducirLista(l, i, false) }, { i, t -> menu(t.title,
+                    "Escuchar ahora" to { tocar { core.play(t) } }, "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
+                    "Quitar de la lista" to { listas.quitar(l, i); ir(P.LISTA) }) })
+                val fila = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                caja.addView(fila, -1, -2)
+                boton("Reproducir todo", fila) { reproducirLista(l, 0, false) }
+                boton("Aleatorio", fila) { reproducirLista(l, 0, true) }
+                boton("Más…", fila) { menuLista(l) }
+                alCambiar = { poner(l.pistas.toList()) }
+            }
             P.GUARDADAS -> {
                 texto("Guardadas", 28f)
                 val st = texto("", 14f)
-                val poner = lista({ _, t -> tocar { core.playSaved(t.id) } }, { _, t -> menu(t.title, "Borrar" to { core.deleteSaved(t.id) }) })
+                val poner = lista({ _, t -> tocar { core.playSaved(t.id) } }, { _, t -> menu(t.title, "Agregar a una lista" to { agregarALista(t) }, "Borrar" to { core.deleteSaved(t.id) }) })
                 val fila = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 caja.addView(fila, -1, -2)
                 val lim = boton("", fila) {
@@ -335,7 +480,7 @@ class MainActivity : Activity() {
                 texto("Cola", 28f)
                 texto("OK: saltar a esa · OK apretado: quitar o mover", 14f)
                 val poner = lista({ i, _ -> core.playQueueIndex(i); ir(P.REPRODUCTOR) }, { i, t -> menu(t.title.removePrefix("▶ "),
-                    "Quitar" to { core.removeFromQueue(i) },
+                    "Agregar a una lista" to { agregarALista(t) }, "Quitar" to { core.removeFromQueue(i) },
                     "Subir" to { if (i > 0) core.moveInQueue(i, i - 1) },
                     "Bajar" to { if (i < core.queue.value.items.size - 1) core.moveInQueue(i, i + 1) }) })
                 val fila = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
@@ -355,7 +500,7 @@ class MainActivity : Activity() {
                 hor.addView(izq, LinearLayout.LayoutParams(dp(270), -1))
                 val der = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false }
                 hor.addView(der, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(36) })
-                Caratula(this).also { carView = it; izq.addView(it, LinearLayout.LayoutParams(dp(240), dp(240)).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
+                Caratula(this).also { carView = it; izq.addView(it, LinearLayout.LayoutParams(dp(220), dp(220)).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
                 val titulo = texto("", 20f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setPadding(0, dp(8), 0, 0) }
                 val artista = texto("", 15f, izq).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.START; setTextColor(Color.parseColor("#B9B0E8")) }
                 val bar = BarraT(this); izq.addView(bar, LinearLayout.LayoutParams(-1, dp(24)).apply { topMargin = dp(6) })
@@ -385,6 +530,7 @@ class MainActivity : Activity() {
                 }
                 val chips2 = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 izq.addView(chips2, LinearLayout.LayoutParams(-1, -2))
+                chip("+ Lista", chips2) { val tr = core.state.value.track; if (tr == null) aviso("No suena nada") else agregarALista(tr) }
                 val stem = chip("", chips2) { core.setStem(when (core.state.value.stem) { StemMode.BOTH -> StemMode.VOICE; StemMode.VOICE -> StemMode.MUSIC; StemMode.MUSIC -> StemMode.BOTH }) }
                 // derecha: tres pestañas
                 val filaT = LinearLayout(this).apply { clipChildren = false }
@@ -393,7 +539,7 @@ class MainActivity : Activity() {
                 der.addView(panel, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
                 val pos = { relojLetra.ahora() }
                 val pSig = lista({ i, _ -> core.playQueueIndex(i) }, { i, t -> menu(t.title.removePrefix("▶ "),
-                    "Quitar" to { core.removeFromQueue(i) }, "Subir" to { if (i > 0) core.moveInQueue(i, i - 1) },
+                    "Agregar a una lista" to { agregarALista(t) }, "Quitar" to { core.removeFromQueue(i) }, "Subir" to { if (i > 0) core.moveInQueue(i, i - 1) },
                     "Bajar" to { if (i < core.queue.value.items.size - 1) core.moveInQueue(i, i + 1) }) }, panel)
                 val lvSig = ultimaLista!!
                 val letra = Letra(this, pos, { core.state.value.durationSec }) { core.state.value.playing }
@@ -403,7 +549,8 @@ class MainActivity : Activity() {
                 panel.addView(letra, FrameLayout.LayoutParams(-1, -1))
                 val pRel = lista({ _, t -> core.play(t) }, { _, t -> menu(t.title,
                     "Escuchar ahora" to { core.play(t) }, "Agregar a la cola" to { core.enqueue(t); aviso("Agregada") },
-                    "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") }) }, panel)
+                    "Poner siguiente" to { core.playNext(t); aviso("Va después de la que suena") },
+                    "Agregar a una lista" to { agregarALista(t) }) }, panel)
                 val lvRel = ultimaLista!!
                 letraRef = letra
                 val filaChips = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
@@ -418,6 +565,9 @@ class MainActivity : Activity() {
                 val fuentesBox = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
                 chip("Fuentes", fuentesBox) { val tr = core.state.value.track; if (tr == null) aviso("No suena nada") else fuentes(tr) }
                 filaChips.addView(fuentesBox, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(18) })
+                val tradBox = LinearLayout(this).apply { gravity = Gravity.CENTER; clipChildren = false }
+                val tradChip = chip("Traducir", tradBox) { traduccionMenu() }
+                filaChips.addView(tradBox, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(18) })
                 val vistas = arrayOf<View>(lvSig, letra, lvRel)
                 val nombres = arrayOf("SIGUIENTES", "LETRA", "RELACIONADAS")
                 val tabs = arrayOfNulls<TextView>(3); val rayas = arrayOfNulls<View>(3)
@@ -468,6 +618,9 @@ class MainActivity : Activity() {
                     etiqueta()
                     cargarCaratula(s.track?.thumbnailUrl)
                     if (letra.datos != l) letra.datos = l
+                    val trd = core.translation.value
+                    letra.traduccion = if (trd.status == "ready" && trd.trackId != null && trd.trackId == l.trackId) trd.lines else emptyList<String>()
+                    tradChip.text = when { !trd.enabled -> "Traducir"; trd.status == "no_key" -> "Falta la llave"; trd.status == "loading" || trd.status == "waiting" -> "Traduciendo…"; trd.status == "ready" -> "Traducción ✓"; trd.status == "error" -> "Traducción ⚠"; else -> "Traducción" }
                     sync.visibility = if (activa == 1 && letra.datos.level != "plain") View.VISIBLE else View.GONE
                     letra.despertar()
                     pSig(q.items.mapIndexed { i, t -> if (i == q.index) t.copy(title = "▶ " + t.title) else t })
@@ -519,6 +672,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (pantalla == P.REPRODUCTOR && letraRef?.isFocused == true && letraRef?.datos?.level == "plain") { tabLetra?.requestFocus(); return }
+        if (pantalla == P.LISTA) { ir(P.LISTAS); return }
         if (pantalla != P.INICIO) { ir(if (pantalla == P.REPRODUCTOR) volverA else P.INICIO); return }
         if (atrasDialogo?.isShowing == true) { salir(); return }
         atrasDialogo = AlertDialog.Builder(this).setTitle("¿Salir de MusicTV?").setMessage("Se va a detener la música. Pulsa Atrás otra vez para salir.")

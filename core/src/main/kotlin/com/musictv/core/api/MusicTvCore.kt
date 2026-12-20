@@ -22,6 +22,9 @@ interface MusicTvCore {
     val downloads: StateFlow<Map<String, Int>> // id -> porcentaje, solo las que están bajando
     val events: SharedFlow<CoreEvent>
 
+    /** Traducción de la letra al español con IA (v0.18). Ver `TranslationState`. */
+    val translation: StateFlow<TranslationState>
+
     /** true si Android dice que es un equipo de poca RAM (isLowRamDevice). La UI debe bajar la calidad (menos estrellas, sin sombras). */
     val lowRam: Boolean
 
@@ -113,6 +116,30 @@ interface MusicTvCore {
      * desde una corrutina y NO guardes los bitmaps por tu cuenta (la caché ya lo hace).
      */
     suspend fun cover(url: String, sizePx: Int): android.graphics.Bitmap?
+
+    // ----- listas entre la tele y el celular (v0.19) -----
+    /**
+     * Manda una lista a TODOS los celulares conectados (`{"t":"playlist",...}`, ver CONTRACT-TV §4.5b). Devuelve a cuántos celulares se les mandó
+     * (0 = no hay ninguno conectado). Máx. 300 canciones, nombre de hasta 100 caracteres, ids de YouTube de 11 caracteres; si algo no cumple,
+     * no manda nada, avisa con `CoreEvent.Error(BAD_MESSAGE)` y devuelve 0. Cuando el celular manda una lista, sale `CoreEvent.PlaylistReceived`.
+     */
+    fun sendPlaylist(name: String, tracks: List<Track>): Int
+
+    // ----- traducción de letras con IA (Gemini) -----
+    /** Prende o apaga la traducción (se recuerda). Prendida, traduce la letra que suena y la guarda para no volver a pedirla. */
+    fun setTranslationEnabled(enabled: Boolean)
+
+    /**
+     * Guarda la llave de Gemini (de https://aistudio.google.com/apikey) en la tele; `null` o vacía la borra. Nunca se vuelve
+     * a mostrar ni sale en el log: `translation.hasKey` dice si hay. Si falta, `status` es "no_key".
+     */
+    fun setTranslationKey(key: String?)
+
+    /** Cambia el modelo de Gemini (avanzado); `null` vuelve al automático. Nombres como "gemini-3.5-flash-lite". */
+    fun setTranslationModel(model: String?)
+
+    /** Vuelve a intentar traducir la letra actual (después de un error). */
+    fun retryTranslation()
 
     // ----- ciclo de vida -----
     fun releaseUi()

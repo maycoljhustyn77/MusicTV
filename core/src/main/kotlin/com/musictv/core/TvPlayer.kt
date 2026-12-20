@@ -10,6 +10,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -95,7 +96,15 @@ class TvPlayer private constructor(appContext: Context) {
 
             override fun onPlayerError(error: PlaybackException) {
                 val down = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
-                listener?.onError(down, error.errorCodeName)
+                // Para diagnosticar: si YouTube contestó con un código HTTP (403, 404, 410...) se agrega al texto
+                var http = -1
+                var c: Throwable? = error
+                var hops = 0
+                while (c != null && hops++ < 8) {
+                    if (c is HttpDataSource.InvalidResponseCodeException) { http = c.responseCode; break }
+                    c = c.cause
+                }
+                listener?.onError(down, if (http > 0) "${error.errorCodeName} HTTP $http" else error.errorCodeName)
             }
         })
     }
