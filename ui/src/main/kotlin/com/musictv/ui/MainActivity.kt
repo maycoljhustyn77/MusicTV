@@ -39,6 +39,10 @@ class MainActivity : Activity() {
     private var seekObjetivo: Double? = null
     private var letraRef: Letra? = null
     private lateinit var listas: Listas
+    private lateinit var horaTv: TextView
+    private val tickHora = object : Runnable {
+        override fun run() { horaTv.text = android.text.format.DateFormat.getTimeFormat(this@MainActivity).format(java.util.Date()); reloj.postDelayed(this, 10_000) }
+    }
     private var listaActual = ""
     private var tabLetra: View? = null
     private var ultimoEstadoMs = 0L
@@ -159,6 +163,11 @@ class MainActivity : Activity() {
     }
 
     private var errDlg: AlertDialog? = null
+    private var traducirId: String? = null   // canción para la que Maycol pidió traducir (solo esa)
+    /** La traducción NO es automática: solo se traduce la canción para la que pulsaste "Traducir". Al cambiar de canción se apaga sola. */
+    private fun vigilarTraduccion() {
+        if (core.translation.value.enabled && (traducirId == null || traducirId != core.state.value.track?.id)) { traducirId = null; core.setTranslationEnabled(false) }
+    }
     /** Los fallos de reproducción traen el detalle de qué pasó (para diagnosticar con una foto): se muestran completos. */
     private fun dialogoError(code: String, m: String) {
         errDlg?.dismiss()
@@ -168,7 +177,12 @@ class MainActivity : Activity() {
     private fun pedirLlave() = pedirTexto("Llave de Gemini (de aistudio.google.com/apikey). Más fácil: pégala desde la app del celular", "") { k -> core.setTranslationKey(k.trim()); if (k.isNotBlank()) aviso("Llave guardada") }
     private fun traduccionMenu() {
         val tr = core.translation.value
-        if (!tr.enabled) { core.setTranslationEnabled(true); if (!tr.hasKey) pedirLlave(); return }
+        if (!tr.enabled) {
+            val id = core.state.value.track?.id
+            if (id == null) { aviso("No suena nada"); return }
+            traducirId = id; core.setTranslationEnabled(true); aviso("Traduciendo solo esta canción")
+            if (!tr.hasKey) pedirLlave(); return
+        }
         val ops = ArrayList<Pair<String, () -> Unit>>()
         if (!tr.hasKey || tr.status == "no_key") ops.add("Poner la llave de Gemini" to { pedirLlave() })
         if (tr.status == "error") ops.add("Reintentar" to { core.retryTranslation() })
@@ -177,7 +191,7 @@ class MainActivity : Activity() {
         ops.add("Modelo de Gemini (avanzado)" to { pedirTexto("Modelo (vacío = automático). Ahora: ${tr.model.ifEmpty { "automático" }}", "") { x -> core.setTranslationModel(x.trim().ifEmpty { null }) } })
         menu("Traducción al español", *ops.toTypedArray())
     }
-    private fun refrescar() { nR++; seguro("pantalla") { alCambiar() } }
+    private fun refrescar() { nR++; seguro("traducción") { vigilarTraduccion() }; seguro("pantalla") { alCambiar() } }
     private val limpiarSeek = Runnable { seekObjetivo = null }
     private var atrasDialogo: AlertDialog? = null
     private var ultimoLento = 0L
@@ -196,7 +210,7 @@ class MainActivity : Activity() {
             diag.execute {
                 val mi = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
                 fun mb(k: String) = (mi.getMemoryStat(k)?.toInt() ?: 0) / 1024
-                val txt = "UI-C17 · Total ${mi.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuad / 5} c/s · $ms ms" + extra
+                val txt = "UI-C19b · Total ${mi.totalPss / 1024} MB · Java+nativo ${mb("summary.java-heap") + mb("summary.native-heap")} MB · ${cuad / 5} c/s · $ms ms" + extra
                 runOnUiThread { medidor.text = txt }
             }
             if (!meteoro.activo && SystemClock.uptimeMillis() > reactivarMeteoro) { meteoro.activo = true; lentos = 0; meteoro.empezar() }
@@ -222,6 +236,8 @@ class MainActivity : Activity() {
         medidor = TextView(this).apply { textSize = 11f; maxLines = 3; maxWidth = dp(700); setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
         raiz.addView(meteoro, FrameLayout.LayoutParams(dp(180), dp(3)))
         raiz.addView(caja)
+        horaTv = TextView(this).apply { textSize = 30f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); setShadowLayer(6f, 0f, 2f, Color.BLACK); visibility = View.GONE }
+        raiz.addView(horaTv, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(30); rightMargin = dp(48) })
         raiz.addView(medidor, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
         setContentView(raiz)
         // Cuadros realmente dibujados; si el meteoro coincide con cuadros lentos, se apaga.
@@ -354,7 +370,7 @@ class MainActivity : Activity() {
     private fun tarjeta(en: ViewGroup, t: String, sub: String, icono: Int, col: Int, accion: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = estados(); isFocusable = true; isClickable = true
         addView(Icono(context, icono, col), LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
-        addView(TextView(context).apply { text = t; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER }, -2, -2)
+        addView(TextView(context).apply { text = t; textSize = 20f; isSingleLine = true; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER }, -2, -2)
         addView(TextView(context).apply { text = sub; textSize = 13f; setTextColor(Color.parseColor("#B9B0E8")); gravity = Gravity.CENTER }, -2, -2)
         setOnFocusChangeListener { v, f -> v.scaleX = if (f) 1.07f else 1f; v.scaleY = v.scaleX }
         setOnClickListener { accion() }
@@ -386,6 +402,8 @@ class MainActivity : Activity() {
         carView = null; urlCaratula = null; letraRef = null; tabLetra = null
         if (p == P.REPRODUCTOR && pantalla != P.REPRODUCTOR) volverA = pantalla
         if (pantalla == P.CELULAR) core.stopPairing()
+        horaTv.visibility = if (p == P.INICIO) View.VISIBLE else View.GONE   // la hora de la tele, solo en el menú
+        reloj.removeCallbacks(tickHora); if (p == P.INICIO) reloj.post(tickHora)
         pantalla = p; alCambiar = {}; barra.accion = {}; caja.removeAllViews()
         when (p) {
             P.INICIO -> {
@@ -688,9 +706,10 @@ class MainActivity : Activity() {
         super.onStart()
         core.resumeUi(); if (pantalla == P.CELULAR) core.startPairing()
         meteoro.empezar(); reloj.post(medir); reloj.post(barra)
+        if (pantalla == P.INICIO) { reloj.removeCallbacks(tickHora); reloj.post(tickHora) }
     }
     override fun onStop() {
-        reloj.removeCallbacks(medir); reloj.removeCallbacks(barra); meteoro.parar(); urlCaratula = null; carView?.img = null
+        reloj.removeCallbacks(tickHora); reloj.removeCallbacks(medir); reloj.removeCallbacks(barra); meteoro.parar(); urlCaratula = null; carView?.img = null
         if (pantalla == P.CELULAR) core.stopPairing()
         core.releaseUi()
         super.onStop()

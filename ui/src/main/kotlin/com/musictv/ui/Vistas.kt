@@ -232,7 +232,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
     }
     private fun crear(j: Int, activo: Boolean, tam0: Float, color: Int): Bloque {
         val ln = datos.lines[j]
-        val b = Bloque(j, if (ln.bg) tam0 * .78f else tam0, activo, lado(ln.agent), ln.bg, color)
+        val b = Bloque(j, if (ln.bg) tam0 * (if (activo) .9f else .78f) else tam0, activo, lado(ln.agent), ln.bg, color)
         val w = ln.words
         if (activo && datos.level == "word" && !w.isNullOrEmpty()) {
             p.textSize = b.tam; val ok = width - 2 * margen
@@ -252,7 +252,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         }
         val tr = if (datos.level == "plain") null else traduccion.getOrNull(j)
         if (!tr.isNullOrBlank()) {
-            b.tamT = b.tam * (if (activo) .5f else .62f); b.trad = partir(tr, b.tamT, 2)
+            b.tamT = b.tam * (if (activo) .66f else .62f); b.trad = partir(tr, b.tamT, 2)
             pt.textSize = b.tamT; b.anchoTrad = FloatArray(b.trad.size) { pt.measureText(b.trad[it]) }
         }
         return b
@@ -319,7 +319,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
                 else {
                     for (x in partir(s, g * .8f, 6)) { plainFilas.add(x); plainEsTrad.add(false) }
                     val tr = traduccion.getOrNull(n)
-                    if (!tr.isNullOrBlank()) for (x in partir(tr, g * .6f, 3)) { plainFilas.add(x); plainEsTrad.add(true) }
+                    if (!tr.isNullOrBlank()) for (x in partir(tr, g * .66f, 3)) { plainFilas.add(x); plainEsTrad.add(true) }
                 }
             }
             scroll = minOf(scroll, maxOf(0, plainFilas.size - 1))
@@ -331,7 +331,7 @@ class Letra(c: Context, private val posicion: () -> Double, private val duracion
         var r = scroll
         while (r < plainFilas.size && y < libre) { val s = plainFilas[r]
             if (s.isNotEmpty()) {
-                if (plainEsTrad[r]) { pt.textSize = g * .6f; pt.color = colTrad; c.drawText(s, (width - pt.measureText(s)) / 2f, y, pt) }
+                if (plainEsTrad[r]) { pt.textSize = g * .66f; pt.color = colTrad; c.drawText(s, (width - pt.measureText(s)) / 2f, y, pt) }
                 else c.drawText(s, (width - p.measureText(s)) / 2f, y, p)
             }
             y += paso; r++ }

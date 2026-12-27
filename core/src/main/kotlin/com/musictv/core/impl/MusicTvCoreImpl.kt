@@ -21,6 +21,7 @@ import com.musictv.core.thumb.ThumbCache
 import com.musictv.core.translate.HttpTransport
 import com.musictv.core.translate.TranslationStore
 import com.musictv.core.translate.Translator
+import com.musictv.core.yt.StreamProbe
 import com.musictv.core.yt.YoutubeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -122,6 +123,8 @@ class MusicTvCoreImpl(
     private var resolveRetried = false  // ya se reintentó en silencio la lectura de YouTube de esta canción
     private var warmed = false            // ya se calentó YouTube en este arranque
     private val failNotes = ArrayList<String>() // qué falló en esta canción (código HTTP por formato), para el aviso de error
+    @Volatile private var probeNote = ""   // resultado de la prueba de diagnóstico del 403 (StreamProbe)
+    private var probeStarted = false       // ya se lanzó la prueba para esta canción
     private var reResolved = false    // ya se volvió a pedir la lista de formatos a YouTube para esta canción
     private var failStreak = 0        // canciones seguidas que fallaron
     private var startMs = 0L          // desde dónde empezar al cargar (y posición mostrada mientras no hay audio)
@@ -825,6 +828,8 @@ class MusicTvCoreImpl(
         reResolved = false
         resolveRetried = false
         failNotes.clear()
+        probeNote = ""
+        probeStarted = false
         startMs = from
         playingLocal = false
         playingStem = false
@@ -943,7 +948,20 @@ class MusicTvCoreImpl(
 
     private fun handlePlayerError(networkDown: Boolean, message: String) {
         Log.w(TAG, "Error del reproductor: $message (formato ${candIdx + 1}/${cands.size})")
-        if (failNotes.size < 8) failNotes.add("${cands.getOrNull(candIdx)?.label ?: "?"}: $message")
+        if (failNotes.size < 8) failNotes.add("${cands.getOrNull(candIdx)?.label ?: "?"}: ${message.replace("ERROR_CODE_IO_BAD_HTTP_STATUS HTTP ", "")}")
+        // Primer 403 de esta canción: se prueba el mismo link de otras formas (en segundo plano) para saber por qué
+        if (!probeStarted && message.contains("HTTP 403")) {
+            val pc = cands.getOrNull(candIdx)
+            if (pc != null) {
+                probeStarted = true
+                probeNote = "prueba pendiente"
+                net.execute {
+                    val r = try { StreamProbe.run(pc) } catch (e: Throwable) { "prueba falló" }
+                    probeNote = r
+                    Log.w(TAG, "Prueba 403: $r")
+                }
+            }
+        }
         val tv = TvPlayer.peek()
         val pos = tv?.positionMs() ?: 0L
         val g = gen
@@ -995,8 +1013,11 @@ class MusicTvCoreImpl(
     }
 
     /** Resumen corto de qué falló (para diagnosticar con una foto de la pantalla): " [formato: motivo; ...]". */
-    private fun detail(): String =
-        if (failNotes.isEmpty()) "" else " [" + failNotes.joinToString("; ").take(300) + "]"
+    private fun detail(): String {
+        if (failNotes.isEmpty()) return ""
+        val probe = if (probeNote.isEmpty()) "" else "{" + probeNote + "} "
+        return " [" + probe + failNotes.joinToString("; ").take(260) + "]"
+    }
 
     /** Marca la canción actual como fallida: avisa, y salta a la siguiente (máximo 3 seguidas) si `skip`. */
     private fun failCurrent(code: String, message: String, skip: Boolean) {
